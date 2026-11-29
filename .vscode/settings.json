@@ -1,0 +1,10 @@
+{
+  "cSpell.words": [
+    "Segoe",
+    "VAPP"
+  ],
+  "java.project.referencedLibraries": [
+    "lib/**/*.jar"
+  ],
+  "claudeCodeChat.permissions.yoloMode": false
+}

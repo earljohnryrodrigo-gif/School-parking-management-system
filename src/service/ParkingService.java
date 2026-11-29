@@ -1,0 +1,2414 @@
+package service;
+
+import model.ParkingRecord;
+import model.ParkingSlot;
+import model.Reservation;
+import model.CampusMapLayout;
+import model.SchoolPersonnel;
+import model.Student;
+import model.UserType;
+import model.Vehicle;
+import model.VehicleApplication;
+import model.VehicleReminder;
+import model.Visitor;
+import database.AccountRepository;
+import database.DatabaseException;
+import security.PasswordHasher;
+
+import javax.imageio.ImageIO;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+public class ParkingService {
+
+    private static final DateTimeFormatter RESERVATION_FORMAT =
+            DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm").withResolverStyle(ResolverStyle.STRICT);
+
+    public static class UserAccount {
+        private final String userId;
+        private final String name;
+        private final String passwordHash;
+        private final UserType userType;
+        private final String profileInfo;
+        private final String fullName;
+        private final String studentId;
+        private final String courseYear;
+        private final String personnelId;
+        private final String department;
+        private final LocalDateTime registeredAt;
+        private String registrationStatus = "APPROVED";
+        private String registrationRejectionReason = "";
+
+        public UserAccount(String userId, String name, String password, UserType userType) {
+            this(userId, name, password, userType, "");
+        }
+
+        public UserAccount(String userId, String name, String password, UserType userType, String profileInfo) {
+            this(userId, name, password, userType, profileInfo, name, "", "", "", "");
+        }
+
+        public UserAccount(String userId, String name, String password, UserType userType, String profileInfo,
+                           String fullName, String studentId, String courseYear) {
+            this(userId, name, password, userType, profileInfo, fullName, studentId, courseYear, "", "");
+        }
+
+        public UserAccount(String userId, String name, String password, UserType userType, String profileInfo,
+                           String fullName, String studentId, String courseYear, String personnelId, String department) {
+            this.userId = userId;
+            this.name = name;
+            this.passwordHash = PasswordHasher.hash(password);
+            this.userType = userType;
+            this.profileInfo = profileInfo == null ? "" : profileInfo;
+            this.fullName = fullName == null ? name : fullName;
+            this.studentId = studentId == null ? "" : studentId;
+            this.courseYear = courseYear == null ? "" : courseYear;
+            this.personnelId = personnelId == null ? "" : personnelId;
+            this.department = department == null ? "" : department;
+            this.registeredAt = LocalDateTime.now();
+        }
+
+        private UserAccount(String userId, String name, String passwordHash, UserType userType,
+                            String profileInfo, String fullName, String studentId, String courseYear,
+                            String personnelId, String department, LocalDateTime registeredAt,
+                            String registrationStatus, String registrationRejectionReason) {
+            this.userId = userId;
+            this.name = name;
+            this.passwordHash = passwordHash;
+            this.userType = userType;
+            this.profileInfo = profileInfo == null ? "" : profileInfo;
+            this.fullName = fullName == null ? name : fullName;
+            this.studentId = studentId == null ? "" : studentId;
+            this.courseYear = courseYear == null ? "" : courseYear;
+            this.personnelId = personnelId == null ? "" : personnelId;
+            this.department = department == null ? "" : department;
+            this.registeredAt = registeredAt;
+            this.registrationStatus = registrationStatus == null ? "APPROVED" : registrationStatus;
+            this.registrationRejectionReason = registrationRejectionReason == null ? "" : registrationRejectionReason;
+        }
+
+        public static UserAccount fromDatabase(database.AccountRepository.AccountRecord record) {
+            return new UserAccount(record.getUserId(), record.getUsername(), record.getPasswordHash(),
+                    record.getUserType(), record.getProfileInfo(), record.getFullName(),
+                    record.getStudentNumber(), record.getCourseYear(), record.getPersonnelNumber(),
+                    record.getDepartment(), record.getRegisteredAt(), record.getRegistrationStatus(),
+                    record.getRegistrationRejectionReason());
+        }
+
+        public String getUserId() {
+            return userId;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public String getPassword() {
+            return passwordHash;
+        }
+
+        public boolean verifyPassword(String candidate) { return PasswordHasher.matches(candidate, passwordHash); }
+
+        public UserType getUserType() {
+            return userType;
+        }
+
+        public String getProfileInfo() { return profileInfo; }
+
+        public String getFullName() { return fullName; }
+
+        public String getStudentId() { return studentId; }
+
+        public String getCourseYear() { return courseYear; }
+        public String getPersonnelId() { return personnelId; }
+        public String getDepartment() { return department; }
+        public LocalDateTime getRegisteredAt() { return registeredAt; }
+
+        public String getRegistrationStatus() { return registrationStatus; }
+
+        public void setRegistrationStatus(String status) {
+            registrationStatus = status == null ? "APPROVED" : status;
+        }
+
+        public String getRegistrationRejectionReason() { return registrationRejectionReason; }
+
+        public void setRegistrationRejectionReason(String reason) {
+            registrationRejectionReason = reason == null ? "" : reason;
+        }
+    }
+
+    private final Map<String, UserAccount> accounts = new HashMap<>();
+    private final AccountRepository accountRepository = new AccountRepository();
+    private final Map<String, Student> students = new HashMap<>();
+    private final Map<String, SchoolPersonnel> personnelMap = new HashMap<>();
+    private final Map<String, Visitor> visitors = new HashMap<>();
+
+    private final List<ParkingSlot> slots = new ArrayList<>();
+    private final List<Vehicle> vehicles = new ArrayList<>();
+    private final List<VehicleApplication> vehicleApplications = new ArrayList<>();
+    private final List<VehicleReminder> vehicleReminders = new ArrayList<>();
+    private final List<Reservation> reservations = new ArrayList<>();
+    private final List<ParkingRecord> records = new ArrayList<>();
+    private CampusMapLayout campusMapLayout = new CampusMapLayout();
+
+    private UserAccount currentUser;
+    private int reservationCounter = 1;
+    private int vehicleCounter = 3;
+    private int vehicleApplicationCounter = 1;
+    private String lastLoginMessage = "";
+
+    public ParkingService() {
+        seedInitialSlots();
+    }
+
+    private void seedInitialSlots() {
+        List<ParkingSlot> defaults = List.of(
+                new ParkingSlot("S-01", "Standard", "Student", true),
+                new ParkingSlot("S-02", "Standard", "Student", true),
+                new ParkingSlot("S-03", "Standard", "Student", true),
+                new ParkingSlot("S-04", "Motorcycle", "Student", true),
+                new ParkingSlot("P-01", "Standard", "School Personnel", true),
+                new ParkingSlot("P-02", "Standard", "School Personnel", true),
+                new ParkingSlot("P-03", "Standard", "School Personnel", true),
+                new ParkingSlot("P-04", "Standard", "School Personnel", true),
+                new ParkingSlot("P-05", "Standard", "School Personnel", true),
+                new ParkingSlot("V-01", "Standard", "Visitor", true),
+                new ParkingSlot("V-02", "Standard", "Visitor", true));
+        try {
+            accountRepository.ensureParkingSlots(defaults);
+            slots.addAll(accountRepository.findAllParkingSlots());
+            reservations.addAll(accountRepository.findAllReservations());
+            records.addAll(accountRepository.findAllParkingRecords());
+            restorePersistedSlotState();
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to load persisted parking state.", ex);
+        }
+    }
+
+    private void restorePersistedSlotState() {
+        for (ParkingSlot slot : slots) {
+            slot.clearAssignments();
+            slot.updateAvailability(slot.isActive());
+        }
+        LocalDateTime now = LocalDateTime.now();
+        for (Reservation reservation : reservations) {
+            if (reservation.getRequesterRole() != UserType.VISITOR
+                    || !"Approved".equalsIgnoreCase(reservation.getStatus())
+                    || !isActiveReservation(reservation, now)) continue;
+            ParkingSlot slot = findStoredSlot(reservation.getSlotNumber());
+            if (slot == null) continue;
+            slot.setAssignedVisitorId(reservation.getRequesterId());
+            slot.setAssignedReservationId(reservation.getReservationId());
+            slot.updateAvailability(false);
+        }
+        for (ParkingRecord record : records) {
+            if (record.getExitTime() != null) continue;
+            ParkingSlot slot = findStoredSlot(record.getSlotNumber());
+            if (slot == null) continue;
+            if (record.getUserType() == UserType.STUDENT) {
+                slot.setAssignedStudentId(record.getHolderId());
+            } else if (record.getUserType() == UserType.SCHOOL_PERSONNEL) {
+                slot.setAssignedPersonnelId(record.getHolderId());
+            } else if (record.getUserType() == UserType.VISITOR) {
+                slot.setAssignedVisitorId(record.getVisitorId());
+                slot.setAssignedReservationId(record.getReservationId());
+            }
+            slot.updateAvailability(false);
+        }
+    }
+
+    private void restoreCurrentUserParkingState(AccountRepository.AccountRecord account) {
+        for (ParkingRecord record : records) {
+            if (record.getExitTime() != null || !account.getUserId().equals(record.getVisitorId())) continue;
+            if (account.getUserType() == UserType.STUDENT) {
+                Student student = students.get(account.getUsername().toLowerCase(Locale.ROOT));
+                if (student != null) student.setAssignedSlotNumber(record.getSlotNumber());
+            } else if (account.getUserType() == UserType.SCHOOL_PERSONNEL) {
+                SchoolPersonnel personnel = personnelMap.get(account.getUsername().toLowerCase(Locale.ROOT));
+                if (personnel != null) personnel.setAssignedSlotNumber(record.getSlotNumber());
+            }
+        }
+    }
+
+    public UserAccount login(String name, String password, UserType expectedType) {
+        return authenticate(name, password, expectedType);
+    }
+
+    /**
+     * Logs in a user and automatically identifies their role from the registered account.
+     * No user-type selection is required -- the account already carries the UserType.
+     */
+    public UserAccount login(String name, String password) {
+        return authenticate(name, password, null);
+    }
+
+    private UserAccount authenticate(String name, String password, UserType expectedType) {
+        lastLoginMessage = "";
+        currentUser = null;
+        if (isBlank(name) || isBlank(password)) return null;
+        UserAccount account;
+        try {
+            AccountRepository.AccountRecord record = accountRepository.findAccountByUsername(name.trim());
+            if (record == null || !PasswordHasher.matches(password, record.getPasswordHash())
+                    || (expectedType != null && record.getUserType() != expectedType)) return null;
+            account = UserAccount.fromDatabase(record);
+            accounts.put(record.getUsername().trim().toLowerCase(Locale.ROOT), account);
+            cacheAuthenticatedAccountData(record, password);
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to authenticate against the Parking-ka-BOSS database.", ex);
+        }
+        if (account.getUserType() == UserType.STUDENT || account.getUserType() == UserType.SCHOOL_PERSONNEL) {
+            if ("PENDING".equalsIgnoreCase(account.getRegistrationStatus())) {
+                lastLoginMessage = "Your " + account.getUserType().getLabel() + " registration is awaiting Parking Administrator approval.";
+                return null;
+            }
+            if ("REJECTED".equalsIgnoreCase(account.getRegistrationStatus())) {
+                lastLoginMessage = "Your " + account.getUserType().getLabel() + " registration was rejected. Administrator reason: "
+                        + account.getRegistrationRejectionReason();
+                return null;
+            }
+        }
+        currentUser = account;
+        return account;
+    }
+
+    private void cacheAuthenticatedAccountData(AccountRepository.AccountRecord record, String password) throws SQLException {
+        String key = record.getUsername().trim().toLowerCase(Locale.ROOT);
+        if (record.getUserType() == UserType.STUDENT) {
+            students.put(key, new Student(record.getStudentNumber(), record.getFullName(), password));
+        } else if (record.getUserType() == UserType.SCHOOL_PERSONNEL) {
+            personnelMap.put(key, new SchoolPersonnel(record.getPersonnelNumber(), record.getFullName(), password));
+        } else if (record.getUserType() == UserType.VISITOR) {
+            visitors.put(key, new Visitor(record.getUserId(), record.getFullName(), password));
+        }
+
+        if (record.getUserType() == UserType.STUDENT || record.getUserType() == UserType.SCHOOL_PERSONNEL) {
+            replaceVehiclesForOwner(record.getUserId(), accountRepository.findVehiclesForOwner(record.getUserId()));
+            replaceApplicationsForOwner(record.getUserId(),
+                    accountRepository.findApplicationsForOwner(record.getUserId()));
+        } else if (record.getUserType() == UserType.VISITOR) {
+            reservations.removeIf(reservation -> record.getUserId().equals(reservation.getRequesterId()));
+            reservations.addAll(accountRepository.findReservationsForRequester(record.getUserId()));
+        }
+        restoreCurrentUserParkingState(record);
+    }
+
+    private void replaceVehiclesForOwner(String ownerId, List<Vehicle> persistedVehicles) {
+        vehicles.removeIf(vehicle -> ownerId.equals(vehicle.getOwnerId()));
+        vehicles.addAll(persistedVehicles);
+    }
+
+    private void replaceApplicationsForOwner(String ownerId, List<VehicleApplication> persistedApplications) {
+        vehicleApplications.removeIf(application -> ownerId.equals(application.getOwnerId()));
+        vehicleApplications.addAll(persistedApplications);
+    }
+
+    public String getLastLoginMessage() {
+        return lastLoginMessage;
+    }
+
+    /** Public combined signup: the Student account and its initial vehicle both wait for review. */
+    public String submitStudentRegistration(String fullName, String studentId, String courseYear,
+                                            String username, String password, String vehicleType,
+                                            String plateNumber) {
+        if (currentUser != null) return "Log out before submitting a public Student registration.";
+        if (isBlank(fullName) || isBlank(studentId) || isBlank(courseYear) || isBlank(username)
+                || isBlank(password) || isBlank(vehicleType) || isBlank(plateNumber)) {
+            return "Complete all Student, account, and vehicle fields.";
+        }
+        String normalizedUsername = username.trim().toLowerCase(Locale.ROOT);
+        String normalizedStudentId = studentId.trim();
+        String normalizedPlate = plateNumber.trim().toUpperCase(Locale.ROOT);
+        String normalizedVehicleType = vehicleType.trim();
+        if (!normalizedVehicleType.equalsIgnoreCase("Motorcycle")
+                && !normalizedVehicleType.equalsIgnoreCase("Car")) {
+            return "Choose Motorcycle or Car as the vehicle type.";
+        }
+
+        String cleanFullName = fullName.trim();
+        String cleanCourseYear = courseYear.trim();
+        String cleanUsername = username.trim();
+        String accountId = AccountRepository.newId("ST-");
+        String vehicleId = AccountRepository.newId("VEH-");
+        String applicationId = AccountRepository.newId("APP-");
+        try {
+            if (accountRepository.usernameExists(cleanUsername)) return "That username already exists.";
+            if (accountRepository.studentNumberExists(normalizedStudentId)) return "That Student ID is already registered.";
+            if (accountRepository.plateNumberExists(normalizedPlate)) return "That plate number is already registered.";
+            accountRepository.createStudentRegistration(accountId, cleanUsername, PasswordHasher.hash(password),
+                    cleanFullName, normalizedStudentId, cleanCourseYear, vehicleId,
+                    normalizedVehicleType.equalsIgnoreCase("Motorcycle") ? "Motorcycle" : "Car",
+                    normalizedPlate, applicationId);
+        } catch (SQLException ex) {
+            DatabaseException databaseError = new DatabaseException("Unable to save the Student registration.", ex);
+            if (databaseError.isDuplicateKey()) {
+                return "The username, Student ID, or plate number is already registered.";
+            }
+            throw databaseError;
+        }
+        UserAccount account = new UserAccount(accountId, cleanUsername, password, UserType.STUDENT,
+                "Student ID: " + normalizedStudentId + " | Course & Year: " + cleanCourseYear,
+                cleanFullName, normalizedStudentId, cleanCourseYear);
+        account.setRegistrationStatus("PENDING");
+        accounts.put(normalizedUsername, account);
+        students.put(normalizedUsername, new Student(normalizedStudentId, cleanFullName, password));
+
+        String normalizedType = normalizedVehicleType.equalsIgnoreCase("Motorcycle") ? "Motorcycle" : "Car";
+        Vehicle vehicle = new Vehicle(vehicleId, normalizedPlate, normalizedType, "Student", accountId,
+                null, "PENDING", null, "", "NOT_REQUIRED");
+        vehicles.add(vehicle);
+        vehicleApplications.add(new VehicleApplication(applicationId, vehicleId, accountId,
+                "STUDENT_INITIAL_REGISTRATION", cleanFullName, normalizedStudentId, cleanCourseYear,
+                normalizedType, normalizedPlate, 0));
+        return "OK";
+    }
+
+    /** Public Personnel signup is disabled; only an Administrator can create these accounts. */
+    public String submitPersonnelRegistration(String fullName, String personnelId, String department,
+                                              String username, String password, String vehicleType, String plateNumber) {
+        return "Only an authenticated Parking Administrator can create School Personnel accounts.";
+    }
+
+    public String createPersonnelAccount(String fullName, String personnelId, String department,
+                                         String username, String password) {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR))
+            return "Only Parking Administrators can create School Personnel accounts.";
+        if (isBlank(fullName) || isBlank(personnelId) || isBlank(department)
+                || isBlank(username) || isBlank(password)) return "Complete all required fields.";
+        String cleanName = fullName.trim();
+        String cleanId = personnelId.trim();
+        String cleanDepartment = department.trim();
+        String cleanUsername = username.trim();
+        String key = cleanUsername.toLowerCase(Locale.ROOT);
+        String accountId = AccountRepository.newId("SP-");
+        try {
+            if (accountRepository.usernameExists(cleanUsername)) return "That username already exists.";
+            if (accountRepository.personnelNumberExists(cleanId)) return "That Personnel ID is already registered.";
+            accountRepository.createPersonnelAccount(accountId, cleanUsername, PasswordHasher.hash(password),
+                    cleanName, cleanId, cleanDepartment);
+        } catch (SQLException ex) {
+            DatabaseException databaseError = new DatabaseException("Unable to create the School Personnel account.", ex);
+            if (databaseError.isDuplicateKey()) return "That username or Personnel ID is already registered.";
+            throw databaseError;
+        }
+        UserAccount account = new UserAccount(accountId, cleanUsername, password, UserType.SCHOOL_PERSONNEL,
+                "Personnel ID: " + cleanId + " | Department: " + cleanDepartment,
+                cleanName, "", "", cleanId, cleanDepartment);
+        accounts.put(key, account);
+        personnelMap.put(key, new SchoolPersonnel(cleanId, cleanName, password));
+        return "OK";
+    }
+
+    /** Public Visitor signup and pending reservation are created as one validated operation. */
+    public String submitVisitorRegistration(String fullName, String username, String password, String vehicleType,
+                                            String plateNumber, String purpose, String requestedDateText) {
+        if (currentUser != null) return "Log out before creating a public Visitor account.";
+        if (isBlank(fullName) || isBlank(username) || isBlank(password) || isBlank(vehicleType)
+                || isBlank(plateNumber) || isBlank(purpose) || isBlank(requestedDateText)) return "Complete all required Visitor and reservation fields.";
+        LocalDate date;
+        try { date = LocalDate.parse(requestedDateText.trim()); }
+        catch (java.time.DateTimeException ex) { return "Enter the reservation date as yyyy-MM-dd."; }
+        if (date.isBefore(LocalDate.now())) return "The reservation date must be today or a future date.";
+        String type = vehicleType.trim();
+        if (!List.of("Car", "Sedan", "SUV", "Van", "Motorcycle").contains(type)) return "Choose a supported vehicle type.";
+        String name = fullName.trim();
+        String cleanUsername = username.trim();
+        String normalizedPlate = plateNumber.trim().toUpperCase(Locale.ROOT);
+        String accountId = AccountRepository.newId("VIS-");
+        String reservationId = AccountRepository.newId("RES-");
+        try {
+            if (accountRepository.usernameExists(cleanUsername)) return "That username already exists.";
+            accountRepository.createVisitorRegistration(accountId, cleanUsername, PasswordHasher.hash(password),
+                    name, type, normalizedPlate, purpose.trim(), date, reservationId);
+        } catch (SQLException ex) {
+            DatabaseException databaseError = new DatabaseException("Unable to save the Visitor registration.", ex);
+            if (databaseError.isDuplicateKey()) return "That username already exists.";
+            throw databaseError;
+        }
+        String key = cleanUsername.toLowerCase(Locale.ROOT);
+        accounts.put(key, new UserAccount(accountId, cleanUsername, password, UserType.VISITOR,
+                "Visitor", name, "", ""));
+        visitors.put(key, new Visitor(accountId, name, password));
+        reservations.add(new Reservation(reservationId, accountId, name, UserType.VISITOR,
+                null, null, null, "Pending", null, normalizedPlate, type,
+                purpose.trim(), date));
+        return "OK";
+    }
+
+    /** Admin-only pending initial Student applications for the Registered Users review view. */
+    public List<VehicleApplication> getPendingStudentRegistrations() {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return Collections.emptyList();
+        try {
+            return Collections.unmodifiableList(accountRepository.findPendingInitialRegistrations());
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to load pending account registrations.", ex);
+        }
+    }
+
+    public VehicleApplication getInitialRegistrationApplication(String username) {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return null;
+        try {
+            VehicleApplication application = accountRepository.findInitialRegistrationApplication(username);
+            return application == null ? null : application.copy();
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to load the initial registration application.", ex);
+        }
+    }
+
+    public String approveStudentRegistration(String username) { return approveInitialAccountRegistration(username); }
+
+    public String approveInitialAccountRegistration(String username) {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return "Only Parking Administrators can approve registrations.";
+        try {
+            return translateInitialRegistrationReview(
+                    accountRepository.approveInitialRegistration(username, currentUser.getUserId(), LocalDate.now()));
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to approve the initial account registration.", ex);
+        }
+    }
+
+    public String rejectStudentRegistration(String username, String reason) { return rejectInitialAccountRegistration(username, reason); }
+
+    public String rejectInitialAccountRegistration(String username, String reason) {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return "Only Administrators can reject registrations.";
+        if (isBlank(reason)) return "A rejection reason is required.";
+        try {
+            return translateInitialRegistrationReview(
+                    accountRepository.rejectInitialRegistration(username, currentUser.getUserId(), reason.trim()));
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to reject the initial account registration.", ex);
+        }
+    }
+
+    private String translateInitialRegistrationReview(String result) {
+        return switch (result) {
+            case "OK" -> "OK";
+            case "NOT_FOUND" -> "Registration account not found.";
+            case "NOT_PENDING" -> "Registration is no longer pending.";
+            case "MISSING_APPLICATION" -> "Pending initial vehicle application not found.";
+            case "MISSING_VEHICLE" -> "Pending initial vehicle record not found.";
+            default -> "Unable to update the initial registration.";
+        };
+    }
+
+    private UserAccount findAccount(String username) {
+        return isBlank(username) ? null : accounts.get(username.trim().toLowerCase(Locale.ROOT));
+    }
+
+    private UserAccount findAccountById(String userId) {
+        if (isBlank(userId)) return null;
+        for (UserAccount account : accounts.values()) if (account.getUserId().equals(userId)) return account;
+        return null;
+    }
+
+    private VehicleApplication findInitialAccountApplication(String accountId) {
+        for (VehicleApplication application : vehicleApplications)
+            if (application.getOwnerId().equals(accountId) && isInitialRegistration(application)) return application;
+        return null;
+    }
+
+    private boolean isInitialRegistration(VehicleApplication application) {
+        return "STUDENT_INITIAL_REGISTRATION".equals(application.getApplicationType())
+                || "PERSONNEL_INITIAL_REGISTRATION".equals(application.getApplicationType());
+    }
+
+    public int getPendingAccountRegistrationCount() {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return 0;
+        try {
+            return accountRepository.countPendingAccountRegistrations();
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to count pending account registrations.", ex);
+        }
+    }
+
+    public int getPendingPaymentVerificationCount() {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return 0;
+        int count = 0;
+        for (VehicleApplication application : vehicleApplications)
+            if ("PENDING_VERIFICATION".equalsIgnoreCase(application.getPaymentStatus())) count++;
+        return count;
+    }
+
+    public void logout() {
+        this.currentUser = null;
+    }
+
+    public UserAccount getCurrentUser() {
+        return currentUser;
+    }
+
+    /** Campus map is a location guide only and contains no parking availability data. */
+    public CampusMapLayout getCampusMapLayout() {
+        if (currentUser == null) return null;
+        return campusMapLayout.copy();
+    }
+
+    /** Only an Administrator can adjust the in-memory campus guide layout. */
+    public boolean moveCampusMapLandmark(String landmarkId, double x, double y) {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return false;
+        return campusMapLayout.setLocation(landmarkId, x, y);
+    }
+
+    public boolean resetCampusMapLayout() {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return false;
+        campusMapLayout = new CampusMapLayout();
+        return true;
+    }
+
+    public List<UserAccount> getAccounts() {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return Collections.emptyList();
+        try {
+            Map<String, UserAccount> visible = new HashMap<>();
+            for (AccountRepository.AccountRecord record : accountRepository.findAccounts()) {
+                UserAccount account = UserAccount.fromDatabase(record);
+                visible.put(account.getUserId(), account);
+            }
+            for (UserAccount account : accounts.values()) visible.putIfAbsent(account.getUserId(), account);
+            return Collections.unmodifiableList(new ArrayList<>(visible.values()));
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to load registered accounts.", ex);
+        }
+    }
+
+    public List<ParkingSlot> getAllSlots() {
+        if (currentUser == null) return Collections.emptyList();
+        return getSlotsForUser(currentUser.getUserType());
+    }
+
+    /**
+     * Returns parking slots filtered by the user's role.
+     * - Students: only Student zone slots (S-01 to S-04)
+     * - School Personnel: only School Personnel zone slots (P-01 to P-05)
+     * - Visitors: only Visitor zone slots (V-01)
+     * - Parking Administrators: all parking slots
+     */
+    public List<ParkingSlot> getSlotsForUser(UserType role) {
+        processVisitorNoShows();
+        if (role == null || currentUser == null) {
+            return Collections.emptyList();
+        }
+        if (currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR) {
+            if (role == UserType.PARKING_ADMINISTRATOR) return copySlots(slots);
+        } else if (role != currentUser.getUserType()) {
+            return Collections.emptyList();
+        }
+        if (currentUser.getUserType() == role
+                && (role == UserType.STUDENT || role == UserType.SCHOOL_PERSONNEL)
+                && !canAccessParkingSlotsForCurrentUser()) return Collections.emptyList();
+
+        String zone;
+        switch (role) {
+            case STUDENT -> zone = "Student";
+            case SCHOOL_PERSONNEL -> zone = "School Personnel";
+            case VISITOR -> zone = "Visitor";
+            default -> zone = null;
+        }
+
+        List<ParkingSlot> filtered = new ArrayList<>();
+        for (ParkingSlot s : slots) {
+            if (zone != null && zone.equalsIgnoreCase(s.getZoneType())) {
+                filtered.add(s);
+            }
+        }
+        return copySlots(filtered);
+    }
+
+    /** Administrator-only view of a single parking zone. */
+    public List<ParkingSlot> getSlotsForAdministratorZone(String zoneType) {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return Collections.emptyList();
+        String normalizedZone = normalizeZoneType(zoneType);
+        if (normalizedZone == null) return Collections.emptyList();
+        List<ParkingSlot> filtered = new ArrayList<>();
+        for (ParkingSlot slot : slots) {
+            if (normalizedZone.equalsIgnoreCase(slot.getZoneType())) filtered.add(slot);
+        }
+        return copySlots(filtered);
+    }
+
+    /**
+     * Classifies a parking slot's status:
+     * - AVAILABLE if the slot is available
+     * - RESERVED if the slot is unavailable but has an active reservation
+     * - OCCUPIED if the slot is unavailable with no active reservation
+     */
+    public enum SlotStatus {
+        AVAILABLE, OCCUPIED, RESERVED
+    }
+
+    public static final class SlotSummary {
+        private final int total, available, occupied, reserved;
+        private SlotSummary(int total, int available, int occupied, int reserved) {
+            this.total = total; this.available = available; this.occupied = occupied; this.reserved = reserved;
+        }
+        public int getTotal() { return total; }
+        public int getAvailable() { return available; }
+        public int getOccupied() { return occupied; }
+        public int getReserved() { return reserved; }
+    }
+
+    /** Aggregate-only capacity data for dashboard cards. */
+    public SlotSummary getSlotSummary(UserType role) {
+        processVisitorNoShows();
+        if (role == null || currentUser == null
+                || (currentUser.getUserType() != UserType.PARKING_ADMINISTRATOR && role != currentUser.getUserType())) {
+            return new SlotSummary(0, 0, 0, 0);
+        }
+        int total = 0, available = 0, occupied = 0, reserved = 0;
+        for (ParkingSlot slot : slots) {
+            String zone = zoneForRole(role);
+            if (zone != null && !zone.equalsIgnoreCase(slot.getZoneType())) continue;
+            total++;
+            SlotStatus status = classifyStoredSlot(slot);
+            if (status == SlotStatus.AVAILABLE) available++;
+            else if (status == SlotStatus.RESERVED) reserved++;
+            else occupied++;
+        }
+        return new SlotSummary(total, available, occupied, reserved);
+    }
+
+    private SlotStatus classifyStoredSlot(ParkingSlot slot) {
+        if (!slot.isActive()) return SlotStatus.OCCUPIED;
+        LocalDateTime now = LocalDateTime.now();
+        if (hasActiveParkingRecordForSlot(slot.getSlotNumber())) return SlotStatus.OCCUPIED;
+        for (Reservation reservation : reservations) {
+            if (reservation.getSlotNumber() != null
+                    && reservation.getSlotNumber().equalsIgnoreCase(slot.getSlotNumber())
+                    && isActiveReservation(reservation, now)) {
+                if ("Arrived".equalsIgnoreCase(reservation.getStatus())) return SlotStatus.OCCUPIED;
+                if ("Approved".equalsIgnoreCase(reservation.getStatus())) return SlotStatus.RESERVED;
+            }
+        }
+        if (slot.getAssignedStudentId() != null || slot.getAssignedPersonnelId() != null
+                || slot.getAssignedVisitorId() != null || slot.getAssignedReservationId() != null
+                || !slot.checkAvailability()) return SlotStatus.OCCUPIED;
+        return SlotStatus.AVAILABLE;
+    }
+
+    public SlotStatus classifySlot(ParkingSlot slot) {
+        if (slot == null) {
+            return SlotStatus.OCCUPIED;
+        }
+        ParkingSlot storedSlot = findStoredSlot(slot.getSlotNumber());
+        if (!canAccessSlot(storedSlot)) return SlotStatus.OCCUPIED;
+        return classifyStoredSlot(storedSlot);
+    }
+
+    /** Current capacity warnings by role zone and compatible vehicle class. */
+    public List<String> getZoneAvailabilityWarnings() {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return Collections.emptyList();
+        processVisitorNoShows();
+        List<String> warnings = new ArrayList<>();
+        String[][] zones = {{"Student", "Student"}, {"School Personnel", "School Personnel"}, {"Visitor", "Visitor"}};
+        String[][] categories = {{"TWO_WHEELER", "2-Wheeler"}, {"FOUR_WHEELER", "4-Wheeler"}};
+        for (String[] zone : zones) {
+            for (String[] category : categories) {
+                boolean available = false;
+                for (ParkingSlot slot : slots) {
+                    if (zone[0].equalsIgnoreCase(slot.getZoneType())
+                            && category[0].equals(slotCategory(slot))
+                            && classifyStoredSlot(slot) == SlotStatus.AVAILABLE) {
+                        available = true;
+                        break;
+                    }
+                }
+                if (!available) warnings.add(zone[1] + " Zone has no available " + category[1] + " parking slots.");
+            }
+        }
+        return Collections.unmodifiableList(warnings);
+    }
+
+    /** Names are reported for review only; this method never renames or removes a slot. */
+    public List<String> getSlotNamingIssues() {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return Collections.emptyList();
+        List<String> issues = new ArrayList<>();
+        for (ParkingSlot slot : slots) {
+            String issue = slotNameValidationError(slot.getSlotNumber(), slot.getZoneType());
+            if (issue != null) issues.add(slot.getSlotNumber() + " in " + slot.getZoneType() + " Zone: " + issue);
+        }
+        return Collections.unmodifiableList(issues);
+    }
+
+    private int statusOrder(SlotStatus status) {
+        return switch (status) {
+            case AVAILABLE -> 0;
+            case OCCUPIED -> 1;
+            case RESERVED -> 2;
+        };
+    }
+
+    /**
+     * Returns parking slots filtered by the user's role, sorted by status:
+     * Available first, then Occupied, then Reserved. Within each status
+     * group, slots are arranged in ascending slot number order.
+     */
+    public List<ParkingSlot> getSlotsSortedByStatus(UserType role) {
+        List<ParkingSlot> filtered = new ArrayList<>(getSlotsForUser(role));
+        filtered.sort((a, b) -> {
+            int orderA = statusOrder(classifySlot(a));
+            int orderB = statusOrder(classifySlot(b));
+            if (orderA != orderB) {
+                return Integer.compare(orderA, orderB);
+            }
+            return a.getSlotNumber().compareToIgnoreCase(b.getSlotNumber());
+        });
+        return filtered;
+    }
+
+    public ParkingSlot findSlot(String slotNumber) {
+        if (isBlank(slotNumber) || currentUser == null) return null;
+        ParkingSlot slot = findStoredSlot(slotNumber);
+        return canAccessSlot(slot) ? slot.copy() : null;
+    }
+
+    private ParkingSlot findStoredSlot(String slotNumber) {
+        if (isBlank(slotNumber)) return null;
+        for (ParkingSlot s : slots) {
+            if (s.getSlotNumber().equalsIgnoreCase(slotNumber.trim())) {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    private List<ParkingSlot> copySlots(List<ParkingSlot> source) {
+        List<ParkingSlot> copies = new ArrayList<>();
+        for (ParkingSlot slot : source) copies.add(slot.copy());
+        return Collections.unmodifiableList(copies);
+    }
+
+    private boolean canAccessSlot(ParkingSlot slot) {
+        if (!canAccessZone(slot)) return false;
+        UserType role = currentUser.getUserType();
+        return (role != UserType.STUDENT && role != UserType.SCHOOL_PERSONNEL) || canAccessParkingSlotsForCurrentUser();
+    }
+
+    private boolean canAccessZone(ParkingSlot slot) {
+        if (slot == null || currentUser == null) return false;
+        if (currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR) return true;
+        String zone = zoneForRole(currentUser.getUserType());
+        return zone != null && zone.equalsIgnoreCase(slot.getZoneType());
+    }
+
+    private String zoneForRole(UserType role) {
+        return switch (role) {
+            case STUDENT -> "Student";
+            case SCHOOL_PERSONNEL -> "School Personnel";
+            case VISITOR -> "Visitor";
+            case PARKING_ADMINISTRATOR -> null;
+        };
+    }
+
+    private boolean isCurrentUser(UserType role) {
+        return currentUser != null && currentUser.getUserType() == role;
+    }
+
+    public String getAssignedSlotForCurrentUser() {
+        if (currentUser == null) return null;
+        String key = currentUser.getName().toLowerCase();
+        if (currentUser.getUserType() == UserType.STUDENT) {
+            Student st = students.get(key);
+            return st != null ? st.viewAssignedSlot() : null;
+        }
+        if (currentUser.getUserType() == UserType.SCHOOL_PERSONNEL) {
+            SchoolPersonnel sp = personnelMap.get(key);
+            return sp != null ? sp.viewAssignedSlot() : null;
+        }
+        return null;
+    }
+
+    /** Compatibility overload retained for callers that have not yet supplied a vehicle. */
+    public String selectSlotForStudent(String slotNumber) {
+        return selectSlotForStudent(slotNumber, null);
+    }
+
+    public String selectSlotForStudent(String slotNumber, String vehicleId) {
+        if (currentUser == null || currentUser.getUserType() != UserType.STUDENT) {
+            return "Only Students can select slots for immediate use.";
+        }
+        Student st = students.get(currentUser.getName().toLowerCase());
+        if (st == null) return "Student profile not found.";
+        if (st.viewAssignedSlot() != null) {
+            return "You already have an active parking session. Please release your current parking slot before parking another vehicle.";
+        }
+        ParkingSlot slot = findStoredSlot(slotNumber);
+        if (!canAccessZone(slot)) return "Slot not found.";
+        if (slot == null) return "Slot not found.";
+        if (!"Student".equalsIgnoreCase(slot.getZoneType())) {
+            return "Students can only select Student zone slots.";
+        }
+        Vehicle vehicle = validateSelectedVehicleForParking(vehicleId, slot);
+        if (vehicle == null) return selectedVehicleValidationMessage(vehicleId, slot);
+        if (classifyStoredSlot(slot) != SlotStatus.AVAILABLE) {
+            return "Slot " + slot.getSlotNumber() + " is not available.";
+        }
+
+        ParkingRecord record = newParkingRecord(vehicle, slot, st.getStudentId(), null, false);
+        persistParkingRecord(record);
+        st.setAssignedSlotNumber(slot.getSlotNumber());
+        slot.updateAvailability(false);
+        slot.setAssignedStudentId(st.getStudentId());
+        records.add(record);
+        return "OK";
+    }
+
+    /** Compatibility overload retained for callers that have not yet supplied a vehicle. */
+    public String selectSlotForPersonnel(String slotNumber) {
+        return selectSlotForPersonnel(slotNumber, null);
+    }
+
+    public String selectSlotForPersonnel(String slotNumber, String vehicleId) {
+        if (currentUser == null || currentUser.getUserType() != UserType.SCHOOL_PERSONNEL) {
+            return "Only School Personnel can select slots for immediate use.";
+        }
+        SchoolPersonnel sp = personnelMap.get(currentUser.getName().toLowerCase());
+        if (sp == null) return "Personnel profile not found.";
+        if (sp.viewAssignedSlot() != null) {
+            return "You already have an active parking session. Please release your current parking slot before parking another vehicle.";
+        }
+        ParkingSlot slot = findStoredSlot(slotNumber);
+        if (!canAccessZone(slot)) return "Slot not found.";
+        if (slot == null) return "Slot not found.";
+        if (!"School Personnel".equalsIgnoreCase(slot.getZoneType())) {
+            return "School Personnel can only select School Personnel zone slots.";
+        }
+        Vehicle vehicle = validateSelectedVehicleForParking(vehicleId, slot);
+        if (vehicle == null) return selectedVehicleValidationMessage(vehicleId, slot);
+        if (classifyStoredSlot(slot) != SlotStatus.AVAILABLE) {
+            return "Slot " + slot.getSlotNumber() + " is not available.";
+        }
+
+        ParkingRecord record = newParkingRecord(vehicle, slot, sp.getPersonnelId(), null, false);
+        persistParkingRecord(record);
+        sp.setAssignedSlotNumber(slot.getSlotNumber());
+        slot.updateAvailability(false);
+        slot.setAssignedPersonnelId(sp.getPersonnelId());
+        records.add(record);
+        return "OK";
+    }
+
+    private ParkingRecord newParkingRecord(Vehicle vehicle, ParkingSlot slot, String holderId,
+                                           String reservationId, boolean surrenderedVisitorId) {
+        return new ParkingRecord(AccountRepository.newId("REC-"), currentUser.getUserId(), holderId,
+                vehicle == null ? null : vehicle.getVehicleId(), reservationId, slot.getSlotNumber(),
+                vehicle == null ? null : vehicle.getPlateNumber(), LocalDateTime.now(), null,
+                surrenderedVisitorId, currentUser.getUserType());
+    }
+
+    private void persistParkingRecord(ParkingRecord record) {
+        try {
+            accountRepository.createParkingRecord(record);
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to record parking entry.", ex);
+        }
+    }
+
+    /** Returns this account's approved, unexpired vehicles that may be selected for a new session. */
+    public List<Vehicle> getApprovedVehiclesForParking() {
+        if (!isVehicleOwnerRole()) return Collections.emptyList();
+        if (isCurrentUser(UserType.STUDENT) || isCurrentUser(UserType.SCHOOL_PERSONNEL)) {
+            UserAccount account = findAccount(currentUser.getName());
+            if (account == null || !"APPROVED".equalsIgnoreCase(account.getRegistrationStatus())) return Collections.emptyList();
+        }
+        List<Vehicle> eligible = new ArrayList<>();
+        for (Vehicle vehicle : vehicles) {
+            if (currentUser.getUserId().equals(vehicle.getOwnerId()) && vehicle.isApprovedAndValid()) {
+                eligible.add(vehicle.copy());
+            }
+        }
+        return Collections.unmodifiableList(eligible);
+    }
+
+    private Vehicle validateSelectedVehicleForParking(String vehicleId, ParkingSlot slot) {
+        if (isBlank(vehicleId) || !isVehicleOwnerRole()) return null;
+        if (isCurrentUser(UserType.STUDENT) || isCurrentUser(UserType.SCHOOL_PERSONNEL)) {
+            UserAccount account = findAccount(currentUser.getName());
+            if (account == null || !"APPROVED".equalsIgnoreCase(account.getRegistrationStatus())) return null;
+        }
+        Vehicle vehicle = findStoredVehicle(vehicleId);
+        if (vehicle == null || !currentUser.getUserId().equals(vehicle.getOwnerId())) return null;
+        if (!vehicle.isApprovedAndValid() || !isVehicleCompatibleWithSlot(vehicle, slot)) return null;
+        return vehicle;
+    }
+
+    private String selectedVehicleValidationMessage(String vehicleId, ParkingSlot slot) {
+        if (isBlank(vehicleId)) return "Select one of your approved vehicles before choosing a parking slot.";
+        Vehicle vehicle = findStoredVehicle(vehicleId);
+        if (vehicle == null || currentUser == null || !currentUser.getUserId().equals(vehicle.getOwnerId())) {
+            return "That vehicle is not registered to the signed-in account.";
+        }
+        if (vehicle.isExpired() || "EXPIRED".equalsIgnoreCase(vehicle.getRegistrationStatus())) {
+            return "The selected vehicle registration has expired. Renew it and wait for approval before parking.";
+        }
+        if (!"APPROVED".equalsIgnoreCase(vehicle.getRegistrationStatus())) {
+            return "The selected vehicle is not approved. Wait for Administrator approval before parking.";
+        }
+        if (vehicle.getExpirationDate() == null) {
+            return "The selected vehicle has no valid approval period. Contact the Administrator before parking.";
+        }
+        if (!isVehicleCompatibleWithSlot(vehicle, slot)) {
+            String vehicleCategory = vehicleCategory(vehicle);
+            String requiredCategory = "TWO_WHEELER".equals(vehicleCategory) ? "Motorcycle / 2-Wheeler" : "Car / 4-Wheeler";
+            return "This vehicle is not compatible with the selected slot. Choose a " + requiredCategory + " slot.";
+        }
+        return "An approved, unexpired, compatible vehicle is required.";
+    }
+
+    private boolean isVehicleCompatibleWithSlot(Vehicle vehicle, ParkingSlot slot) {
+        if (vehicle == null || slot == null) return false;
+        return isVehicleTypeCompatibleWithSlot(vehicle.getVehicleType(), slot);
+    }
+
+    private boolean isVehicleTypeCompatibleWithSlot(String vehicleType, ParkingSlot slot) {
+        if (slot == null) return false;
+        String vehicleCategory = vehicleCategory(vehicleType);
+        String slotCategory = slotCategory(slot);
+        return vehicleCategory != null && vehicleCategory.equals(slotCategory);
+    }
+
+    private String vehicleCategory(Vehicle vehicle) {
+        return vehicle == null ? null : vehicleCategory(vehicle.getVehicleType());
+    }
+
+    private String vehicleCategory(String vehicleType) {
+        String type = vehicleType == null ? "" : vehicleType.trim().toLowerCase();
+        if (type.equals("motorcycle") || type.equals("motorbike")) return "TWO_WHEELER";
+        if (type.equals("car") || type.equals("sedan") || type.equals("suv") || type.equals("van")) return "FOUR_WHEELER";
+        return null;
+    }
+
+    /** Existing slotType values represent the physical size within each role-specific zone. */
+    private String slotCategory(ParkingSlot slot) {
+        String type = slot.getSlotType() == null ? "" : slot.getSlotType().trim().toLowerCase();
+        if (type.equals("motorcycle") || type.equals("2-wheeler") || type.equals("two-wheeler")) return "TWO_WHEELER";
+        if (type.equals("standard") || type.equals("pwd") || type.equals("car")
+                || type.equals("4-wheeler") || type.equals("four-wheeler")) return "FOUR_WHEELER";
+        return null;
+    }
+
+    /** Legacy entry point retained; Personnel must also identify the registered vehicle being reserved. */
+    public String requestReservation(String slotNumber, String startDateTime, String endDateTime) {
+        return requestReservation(slotNumber, startDateTime, endDateTime, null);
+    }
+
+    public String requestReservation(String slotNumber, String startDateTime, String endDateTime, String vehicleId) {
+        if (currentUser == null) return "Not logged in.";
+        UserType role = currentUser.getUserType();
+        if (role == UserType.VISITOR) {
+            return "Visitors must submit the Visitor reservation form; the Administrator assigns the slot and time.";
+        }
+        if (role != UserType.SCHOOL_PERSONNEL) {
+            return "Only School Personnel can use this reservation request.";
+        }
+        ParkingSlot slot = findStoredSlot(slotNumber);
+        if (!canAccessZone(slot)) return "Slot not found.";
+        if (slot == null) return "Slot not found.";
+        if (role == UserType.SCHOOL_PERSONNEL && !"School Personnel".equalsIgnoreCase(slot.getZoneType())) {
+            return "School Personnel can only request School Personnel zone slots.";
+        }
+        Vehicle personnelVehicle = null;
+        if (role == UserType.SCHOOL_PERSONNEL) {
+            personnelVehicle = validateSelectedVehicleForParking(vehicleId, slot);
+            if (personnelVehicle == null) return selectedVehicleValidationMessage(vehicleId, slot);
+            SchoolPersonnel holder = personnelMap.get(currentUser.getName().toLowerCase());
+            if (holder != null && holder.viewAssignedSlot() != null) {
+                return "You already have an assigned slot (" + holder.viewAssignedSlot()
+                        + "). Release it before requesting a reservation.";
+            }
+        }
+        if (classifyStoredSlot(slot) != SlotStatus.AVAILABLE) {
+            return "Slot " + slot.getSlotNumber() + " is currently not available.";
+        }
+
+        String dateError = validateReservationWindow(startDateTime, endDateTime);
+        if (dateError != null) {
+            return dateError;
+        }
+
+        String conflictError = validateReservationConflicts(slot, startDateTime, endDateTime);
+        if (conflictError != null) {
+            return conflictError;
+        }
+
+        Reservation res = new Reservation(
+                "RES-" + (reservationCounter++),
+                currentUser.getUserId(),
+                currentUser.getName(),
+                role,
+                slot.getSlotNumber(),
+                startDateTime.trim(),
+                endDateTime.trim(),
+                "Pending",
+                personnelVehicle == null ? null : personnelVehicle.getVehicleId(),
+                null,
+                null,
+                null,
+                null
+        );
+        reservations.add(res);
+        return "OK";
+    }
+
+    /** Visitor requests contain no chosen slot or arrival/departure time; the Administrator assigns both later. */
+    public String submitVisitorReservation(String fullName, String plateNumber, String vehicleType,
+                                           String visitPurpose, String requestedDateText) {
+        if (!isCurrentUser(UserType.VISITOR)) return currentUser == null
+                ? "Not logged in." : "Only Visitors can submit Visitor reservation requests.";
+        if (isBlank(fullName) || isBlank(plateNumber) || isBlank(vehicleType)
+                || isBlank(visitPurpose) || isBlank(requestedDateText)) {
+            return "Complete your name, plate number, vehicle type, visit purpose, and reservation date.";
+        }
+        String normalizedType = vehicleType.trim();
+        if (!List.of("Car", "Sedan", "SUV", "Van", "Motorcycle").contains(normalizedType)) {
+            return "Choose Car, Sedan, SUV, Van, or Motorcycle as the vehicle type.";
+        }
+        LocalDate requestedDate;
+        try {
+            requestedDate = LocalDate.parse(requestedDateText.trim());
+        } catch (java.time.DateTimeException ex) {
+            return "Enter the reservation date as yyyy-MM-dd.";
+        }
+        if (requestedDate.isBefore(LocalDate.now())) return "The reservation date must be today or a future date.";
+
+        try {
+            reloadPersistedVisitorReservations(currentUser.getUserId());
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to check existing Visitor reservations.", ex);
+        }
+        processVisitorNoShows();
+        String cleanPlate = plateNumber.trim().toUpperCase();
+        Reservation activeReservation = findActiveVisitorReservationInMemory(currentUser.getUserId());
+        if (activeReservation != null) return activeVisitorReservationMessage(activeReservation);
+        String reservationId = AccountRepository.newId("RES-");
+        boolean created;
+        try {
+            activeReservation = accountRepository.findActiveVisitorReservation(currentUser.getUserId());
+            if (activeReservation != null) return activeVisitorReservationMessage(activeReservation);
+            created = accountRepository.createVisitorReservationIfNoneActive(reservationId,
+                    currentUser.getUserId(), fullName.trim(), cleanPlate, normalizedType,
+                    visitPurpose.trim(), requestedDate);
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to save the Visitor reservation.", ex);
+        }
+        if (!created) {
+            return "You already have an active Visitor reservation. Wait until it is completed, cancelled, rejected, or marked no-show before submitting another request.";
+        }
+        Reservation reservation = new Reservation(reservationId, currentUser.getUserId(),
+                fullName.trim(), UserType.VISITOR, null, null, null, "Pending", null,
+                cleanPlate, normalizedType, visitPurpose.trim(), requestedDate);
+        reservations.add(reservation);
+        return "OK";
+    }
+
+    private Reservation findActiveVisitorReservationInMemory(String requesterId) {
+        for (Reservation reservation : reservations) {
+            if (requesterId.equals(reservation.getRequesterId())
+                    && reservation.getRequesterRole() == UserType.VISITOR
+                    && isActiveVisitorReservation(reservation)) return reservation;
+        }
+        return null;
+    }
+
+    private List<Reservation> reloadPersistedVisitorReservations(String requesterId) throws SQLException {
+        List<Reservation> persisted = accountRepository.findReservationsForRequester(requesterId);
+        reservations.removeIf(reservation -> requesterId.equals(reservation.getRequesterId()));
+        reservations.addAll(persisted);
+        return persisted;
+    }
+
+    private boolean isActiveVisitorReservation(Reservation reservation) {
+        return "Pending".equalsIgnoreCase(reservation.getStatus())
+                || "Approved".equalsIgnoreCase(reservation.getStatus())
+                || "Arrived".equalsIgnoreCase(reservation.getStatus());
+    }
+
+    private String activeVisitorReservationMessage(Reservation reservation) {
+        String slotDetails = reservation.getSlotNumber() == null
+                ? "" : " Assigned slot: " + reservation.getSlotNumber() + ".";
+        return "You already have an active Visitor reservation."
+                + slotDetails
+                + " Wait until it is completed, cancelled, rejected, or marked no-show before submitting another request.";
+    }
+
+    /** Administrator-only list of currently available Visitor-zone slots for assignment. */
+    public List<ParkingSlot> getAvailableVisitorSlots() {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return Collections.emptyList();
+        processVisitorNoShows();
+        List<ParkingSlot> available = new ArrayList<>();
+        for (ParkingSlot slot : slots) {
+            if ("Visitor".equalsIgnoreCase(slot.getZoneType())
+                    && classifyStoredSlot(slot) == SlotStatus.AVAILABLE) {
+                available.add(slot.copy());
+            }
+        }
+        return Collections.unmodifiableList(available);
+    }
+
+    public int getPendingVisitorReservationCount() {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return 0;
+        reloadPersistedReservationsForAdministrator();
+        processVisitorNoShows();
+        int count = 0;
+        for (Reservation reservation : reservations) {
+            if (reservation.getRequesterRole() == UserType.VISITOR
+                    && "Pending".equalsIgnoreCase(reservation.getStatus())) count++;
+        }
+        return count;
+    }
+
+    /** Assigns an available Visitor slot and Administrator-selected times before approving the request. */
+    public String assignAndApproveVisitorReservation(String reservationId, String slotNumber,
+                                                      String startTime, String endTime) {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return "Only Administrators can assign and approve Visitor reservations.";
+        Reservation reservation = findReservation(reservationId);
+        if (reservation == null) return "Reservation not found.";
+        if (reservation.getRequesterRole() != UserType.VISITOR) return "This action is only for Visitor reservations.";
+        if (!"Pending".equalsIgnoreCase(reservation.getStatus())) return "Reservation is already " + reservation.getStatus() + ".";
+        ParkingSlot slot = findStoredSlot(slotNumber);
+        if (slot == null || !"Visitor".equalsIgnoreCase(slot.getZoneType())) return "Choose a Visitor-zone slot.";
+        if (classifyStoredSlot(slot) != SlotStatus.AVAILABLE) return "That slot is occupied or already reserved.";
+        if (reservation.getRequestedDate() == null) return "This Visitor request has no valid reservation date.";
+        if (!isVehicleTypeCompatibleWithSlot(reservation.getVehicleType(), slot)) {
+            return "The selected Visitor slot is not compatible with this vehicle type.";
+        }
+
+        String startDateTime = combineReservationDateAndTime(reservation.getRequestedDate(), startTime);
+        String endDateTime = combineReservationDateAndTime(reservation.getRequestedDate(), endTime);
+        if (startDateTime == null || endDateTime == null) return "Enter start and end times as HH:mm.";
+        String windowError = validateReservationWindow(startDateTime, endDateTime);
+        if (windowError != null) return windowError;
+        String conflict = reservationWindowConflict(slot.getSlotNumber(), startDateTime, endDateTime, reservationId);
+        if (conflict != null) return conflict;
+
+        Reservation approvedReservation = reservation.copy();
+        approvedReservation.assignSlotAndTime(slot.getSlotNumber(), startDateTime, endDateTime);
+        approvedReservation.approve();
+        try {
+            accountRepository.updateVisitorReservation(approvedReservation, slot);
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to approve the Visitor reservation.", ex);
+        }
+        reservation.assignSlotAndTime(slot.getSlotNumber(), startDateTime, endDateTime);
+        reservation.approve();
+        slot.updateAvailability(false);
+        slot.setAssignedVisitorId(reservation.getRequesterId());
+        slot.setAssignedReservationId(reservation.getReservationId());
+        return "OK";
+    }
+
+    private String combineReservationDateAndTime(LocalDate date, String timeText) {
+        if (date == null || isBlank(timeText)) return null;
+        try {
+            LocalTime time = LocalTime.parse(timeText.trim(), DateTimeFormatter.ofPattern("HH:mm").withResolverStyle(ResolverStyle.STRICT));
+            return date + " " + time.format(DateTimeFormatter.ofPattern("HH:mm"));
+        } catch (java.time.DateTimeException ex) {
+            return null;
+        }
+    }
+
+    private String reservationWindowConflict(String slotNumber, String startDateTime,
+                                            String endDateTime, String exceptReservationId) {
+        LocalDateTime start = parseReservationDateTime(startDateTime);
+        LocalDateTime end = parseReservationDateTime(endDateTime);
+        if (start == null || end == null) return "Invalid reservation date or time.";
+        Reservation candidate = findReservation(exceptReservationId);
+        for (Reservation existing : reservations) {
+            if (existing.getReservationId().equalsIgnoreCase(exceptReservationId)
+                    || !isActiveReservation(existing, LocalDateTime.now())) continue;
+            LocalDateTime existingStart = parseReservationDateTime(existing.getStartDateTime());
+            LocalDateTime existingEnd = parseReservationDateTime(existing.getEndDateTime());
+            if (existingStart == null || existingEnd == null || !windowsOverlap(start, end, existingStart, existingEnd)) continue;
+            if (existing.getSlotNumber() != null && slotNumber.equalsIgnoreCase(existing.getSlotNumber())) {
+                return "That slot already has an overlapping reservation.";
+            }
+            if (candidate != null && candidate.getRequesterId().equals(existing.getRequesterId())) {
+                return "This Visitor already has an overlapping reservation.";
+            }
+        }
+        return null;
+    }
+
+    private Reservation findReservation(String reservationId) {
+        if (isBlank(reservationId)) return null;
+        for (Reservation reservation : reservations) {
+            if (reservation.getReservationId().equalsIgnoreCase(reservationId.trim())) return reservation;
+        }
+        return null;
+    }
+
+    public String validateReservationWindow(String startDateTime, String endDateTime) {
+        if (isBlank(startDateTime) || isBlank(endDateTime)) {
+            return "Start and end date/time are required.";
+        }
+        LocalDateTime start = parseReservationDateTime(startDateTime);
+        LocalDateTime end = parseReservationDateTime(endDateTime);
+        if (start == null || end == null) {
+            return "Invalid date/time format. Use yyyy-MM-dd HH:mm (e.g., 2026-11-27 08:00).";
+        }
+        if (!start.isAfter(LocalDateTime.now())) {
+            return "Start time must be in the future.";
+        }
+        if (!end.isAfter(start)) {
+            return "End time must be after the start time.";
+        }
+        return null;
+    }
+
+    private String validateReservationConflicts(ParkingSlot slot, String startDateTime, String endDateTime) {
+        if (slot == null) return "Choose a valid parking slot.";
+        LocalDateTime newStart = parseReservationDateTime(startDateTime);
+        LocalDateTime newEnd = parseReservationDateTime(endDateTime);
+        if (newStart == null || newEnd == null) {
+            return "Invalid date/time format. Use yyyy-MM-dd HH:mm (e.g., 2026-11-27 08:00).";
+        }
+
+        String requesterId = currentUser.getUserId();
+        LocalDateTime now = LocalDateTime.now();
+
+        for (Reservation existing : reservations) {
+            if (!isActiveReservation(existing, now)) continue;
+            if (existing.getSlotNumber() == null) continue;
+
+            LocalDateTime exStart = parseReservationDateTime(existing.getStartDateTime());
+            LocalDateTime exEnd = parseReservationDateTime(existing.getEndDateTime());
+            if (exStart == null || exEnd == null) continue;
+            if (!windowsOverlap(newStart, newEnd, exStart, exEnd)) continue;
+
+            boolean sameRequester = requesterId.equals(existing.getRequesterId());
+            boolean sameSlot = existing.getSlotNumber().equalsIgnoreCase(slot.getSlotNumber());
+
+            if (sameRequester && sameSlot && exStart.equals(newStart) && exEnd.equals(newEnd)) {
+                return "Duplicate reservation: you already requested slot " + slot.getSlotNumber()
+                        + " for this time (" + existing.getReservationId() + ").";
+            }
+            if (sameSlot) {
+                return "Slot " + slot.getSlotNumber() + " is already reserved for an overlapping time.";
+            }
+            if (sameRequester) {
+                return "You already have a reservation (" + existing.getReservationId()
+                        + ") for slot " + existing.getSlotNumber() + " that overlaps this time.";
+            }
+        }
+
+        if (currentUser.getUserType() == UserType.SCHOOL_PERSONNEL) {
+            for (Reservation existing : reservations) {
+                if (isActiveReservation(existing, now) && requesterId.equals(existing.getRequesterId())) {
+                    return "You already have an active reservation (" + existing.getReservationId()
+                            + ") for slot " + existing.getSlotNumber()
+                            + ". School Personnel can hold only one active reservation at a time.";
+                }
+            }
+        }
+        return null;
+    }
+
+    private String validateApprovalConflicts(Reservation target) {
+        LocalDateTime tStart = parseReservationDateTime(target.getStartDateTime());
+        LocalDateTime tEnd = parseReservationDateTime(target.getEndDateTime());
+        if (tStart == null || tEnd == null) {
+            return "Reservation has an invalid date/time. Reject it instead.";
+        }
+        for (Reservation other : reservations) {
+            if (other == target || !"Approved".equalsIgnoreCase(other.getStatus())) continue;
+            if (other.getSlotNumber() == null) continue;
+
+            LocalDateTime oStart = parseReservationDateTime(other.getStartDateTime());
+            LocalDateTime oEnd = parseReservationDateTime(other.getEndDateTime());
+            if (oStart == null || oEnd == null) continue;
+            if (!windowsOverlap(tStart, tEnd, oStart, oEnd)) continue;
+
+            if (other.getSlotNumber().equalsIgnoreCase(target.getSlotNumber())) {
+                return "Slot " + target.getSlotNumber() + " is already approved for an overlapping time ("
+                        + other.getReservationId() + ").";
+            }
+            if (other.getRequesterId().equals(target.getRequesterId())) {
+                return "The requester already has an approved reservation (" + other.getReservationId()
+                        + ") that overlaps this time.";
+            }
+        }
+        return null;
+    }
+
+    private String validatePersonnelApprovalLimit(Reservation target) {
+        if (target.getRequesterRole() != UserType.SCHOOL_PERSONNEL) return null;
+        LocalDateTime now = LocalDateTime.now();
+        for (Reservation other : reservations) {
+            if (other == target) continue;
+            if (isActiveReservation(other, now) && target.getRequesterId().equals(other.getRequesterId())) {
+                return "You already have an active reservation (" + other.getReservationId()
+                        + ") for slot " + other.getSlotNumber()
+                        + ". School Personnel can hold only one active reservation at a time.";
+            }
+        }
+        return null;
+    }
+
+    private boolean isActiveReservation(Reservation r, LocalDateTime now) {
+        if ("Arrived".equalsIgnoreCase(r.getStatus())) return true;
+        boolean active = "Pending".equalsIgnoreCase(r.getStatus()) || "Approved".equalsIgnoreCase(r.getStatus());
+        if (!active) return false;
+        LocalDateTime end = parseReservationDateTime(r.getEndDateTime());
+        return end == null || end.isAfter(now);
+    }
+
+    private boolean windowsOverlap(LocalDateTime aStart, LocalDateTime aEnd, LocalDateTime bStart, LocalDateTime bEnd) {
+        return aStart.isBefore(bEnd) && bStart.isBefore(aEnd);
+    }
+
+    private LocalDateTime parseReservationDateTime(String text) {
+        if (isBlank(text)) return null;
+        try {
+            return LocalDateTime.parse(text.trim(), RESERVATION_FORMAT);
+        } catch (DateTimeParseException ex) {
+            return null;
+        }
+    }
+
+    public List<Reservation> getReservations() {
+        processVisitorNoShows();
+        if (currentUser == null) return Collections.emptyList();
+        if (currentUser.getUserType() == UserType.VISITOR) {
+            try {
+                List<Reservation> persisted = reloadPersistedVisitorReservations(currentUser.getUserId());
+                List<Reservation> copies = new ArrayList<>();
+                for (Reservation reservation : persisted) copies.add(reservation.copy());
+                return Collections.unmodifiableList(copies);
+            } catch (SQLException ex) {
+                throw new DatabaseException("Unable to load Visitor reservations.", ex);
+            }
+        }
+        if (currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR) {
+            reloadPersistedReservationsForAdministrator();
+        }
+        List<Reservation> visible = new ArrayList<>();
+        for (Reservation reservation : reservations) {
+            if (currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR
+                    || currentUser.getUserId().equals(reservation.getRequesterId())) {
+                visible.add(reservation.copy());
+            }
+        }
+        return Collections.unmodifiableList(visible);
+    }
+
+    private void reloadPersistedReservationsForAdministrator() {
+        try {
+            for (Reservation reservation : accountRepository.findAllReservations()) {
+                reservations.removeIf(existing ->
+                        existing.getReservationId().equals(reservation.getReservationId()));
+                reservations.add(reservation);
+            }
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to load reservations from the Parking-ka-BOSS database.", ex);
+        }
+    }
+
+    public String approveReservation(String reservationId) {
+        if (currentUser == null || currentUser.getUserType() != UserType.PARKING_ADMINISTRATOR) {
+            return "Only Parking Administrators can approve reservations.";
+        }
+        for (Reservation r : reservations) {
+            if (r.getReservationId().equalsIgnoreCase(reservationId)) {
+                if (!"Pending".equalsIgnoreCase(r.getStatus())) {
+                    return "Reservation is already " + r.getStatus() + ".";
+                }
+                if (r.getRequesterRole() == UserType.VISITOR) {
+                    return "Assign an available Visitor slot and time before approving this request.";
+                }
+                ParkingSlot slot = findStoredSlot(r.getSlotNumber());
+                if (slot == null || classifyStoredSlot(slot) != SlotStatus.AVAILABLE) {
+                    return "Target slot is no longer available.";
+                }
+                String expectedZone = r.getRequesterRole() == UserType.VISITOR ? "Visitor" : "School Personnel";
+                if (!expectedZone.equalsIgnoreCase(slot.getZoneType())) {
+                    return "Slot " + slot.getSlotNumber() + " is not in the requester's zone.";
+                }
+                String windowError = validateReservationWindow(r.getStartDateTime(), r.getEndDateTime());
+                if (windowError != null) {
+                    return "Cannot approve: " + windowError + " Reject this reservation instead.";
+                }
+                String approvalConflict = validateApprovalConflicts(r);
+                if (approvalConflict != null) {
+                    return approvalConflict;
+                }
+                String personnelLimit = validatePersonnelApprovalLimit(r);
+                if (personnelLimit != null) {
+                    return personnelLimit;
+                }
+                Vehicle reservedVehicle = findStoredVehicle(r.getVehicleId());
+                if (reservedVehicle == null || !r.getRequesterId().equals(reservedVehicle.getOwnerId())) {
+                    return "The reservation's vehicle is missing or is not owned by the requester.";
+                }
+                if (!reservedVehicle.isApprovedAndValid()) {
+                    return "The reservation's vehicle is pending approval or expired.";
+                }
+                if (!isVehicleCompatibleWithSlot(reservedVehicle, slot)) {
+                    return "The reserved vehicle is not compatible with this slot.";
+                }
+                ParkingRecord record = new ParkingRecord(AccountRepository.newId("REC-"),
+                        r.getRequesterId(), r.getRequesterId(), r.getVehicleId(), null,
+                        slot.getSlotNumber(), reservedVehicle.getPlateNumber(), LocalDateTime.now(),
+                        null, false, r.getRequesterRole());
+                persistParkingRecord(record);
+                r.approve();
+                slot.updateAvailability(false);
+                slot.setAssignedPersonnelId(r.getRequesterId());
+                SchoolPersonnel sp = personnelMap.get(r.getRequesterName().toLowerCase());
+                if (sp != null) sp.reservedSlot(slot.getSlotNumber());
+                records.add(record);
+                return "OK";
+            }
+        }
+        return "Reservation ID not found.";
+    }
+
+    public String rejectReservation(String reservationId) {
+        return rejectReservation(reservationId, "");
+    }
+
+    public String rejectReservation(String reservationId, String reason) {
+        if (currentUser == null || currentUser.getUserType() != UserType.PARKING_ADMINISTRATOR) {
+            return "Only Parking Administrators can reject reservations.";
+        }
+        if (isBlank(reason)) return "A rejection reason is required.";
+        for (Reservation r : reservations) {
+            if (r.getReservationId().equalsIgnoreCase(reservationId)) {
+                if (!"Pending".equalsIgnoreCase(r.getStatus())) {
+                    return "Reservation is already " + r.getStatus() + ".";
+                }
+                if (r.getRequesterRole() == UserType.VISITOR) {
+                    Reservation rejectedReservation = r.copy();
+                    rejectedReservation.reject(reason);
+                    try {
+                        accountRepository.updateVisitorReservation(rejectedReservation);
+                    } catch (SQLException ex) {
+                        throw new DatabaseException("Unable to reject the Visitor reservation.", ex);
+                    }
+                }
+                r.reject(reason);
+                return "OK";
+            }
+        }
+        return "Reservation ID not found.";
+    }
+
+    public String markVisitorArrived(String reservationId) {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return "Only Administrators can mark a Visitor as arrived.";
+        reloadPersistedReservationsForAdministrator();
+        Reservation reservation = findReservation(reservationId);
+        if (reservation == null) return "Reservation not found.";
+        if (reservation.getRequesterRole() != UserType.VISITOR) return "Arrival processing is only for Visitor reservations.";
+        if (!"Approved".equalsIgnoreCase(reservation.getStatus())) return "Only an approved Visitor reservation can be marked arrived.";
+        ParkingSlot slot = findStoredSlot(reservation.getSlotNumber());
+        if (slot == null) return "The assigned Visitor slot is no longer available.";
+        if (hasActiveParkingRecordForSlot(slot.getSlotNumber())) {
+            return "The assigned slot already has an active parking record.";
+        }
+        if (!restoreVisitorSlotAssignment(slot, reservation)
+                || !isSlotHeldByReservation(slot, reservation) || slot.checkAvailability()) {
+            return "The assigned slot is no longer reserved by this reservation.";
+        }
+        LocalDateTime now = LocalDateTime.now();
+        Reservation arrivedReservation = reservation.copy();
+        arrivedReservation.markArrived(now);
+        ParkingRecord record = new ParkingRecord(AccountRepository.newId("REC-"),
+                reservation.getRequesterId(), reservation.getRequesterId(), null,
+                reservation.getReservationId(), slot.getSlotNumber(), reservation.getPlateNumber(),
+                now, null, true, UserType.VISITOR);
+        try {
+            accountRepository.recordVisitorArrival(arrivedReservation, record);
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to record the Visitor arrival.", ex);
+        }
+        reservation.markArrived(now);
+        records.add(record);
+        return "OK";
+    }
+
+    public String markVisitorDeparted(String reservationId) {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return "Only Administrators can mark a Visitor as departed.";
+        Reservation reservation = findReservation(reservationId);
+        if (reservation == null) return "Reservation not found.";
+        if (reservation.getRequesterRole() != UserType.VISITOR) return "Departure processing is only for Visitor reservations.";
+        if (!"Arrived".equalsIgnoreCase(reservation.getStatus())) return "Only an arrived Visitor can be marked departed.";
+        ParkingSlot slot = findStoredSlot(reservation.getSlotNumber());
+        if (!isSlotHeldByReservation(slot, reservation) || slot.checkAvailability()) {
+            return "The assigned slot is no longer occupied by this reservation.";
+        }
+        ParkingRecord activeRecord = findActiveVisitorRecord(reservation);
+        if (activeRecord == null || hasOtherActiveParkingRecordForSlot(slot.getSlotNumber(), activeRecord)) {
+            return "The active parking record does not match this reservation; the slot was not released.";
+        }
+
+        LocalDateTime now = LocalDateTime.now();
+        Reservation departedReservation = reservation.copy();
+        departedReservation.markDeparted(now);
+        try {
+            accountRepository.recordVisitorDeparture(departedReservation, activeRecord.getRecordId(), now);
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to record the Visitor departure.", ex);
+        }
+        reservation.markDeparted(now);
+        activeRecord.recordExit(now);
+        slot.clearAssignments();
+        slot.updateAvailability(true);
+        return "OK";
+    }
+
+    /** System maintenance operation, called by the dashboard timer and reservation reads. */
+    public int processVisitorNoShows() {
+        return processVisitorNoShowsAt(LocalDateTime.now());
+    }
+
+    private int processVisitorNoShowsAt(LocalDateTime now) {
+        int processed = 0;
+        for (Reservation reservation : reservations) {
+            if (reservation.getRequesterRole() != UserType.VISITOR
+                    || !"Approved".equalsIgnoreCase(reservation.getStatus())) continue;
+            LocalDateTime start = parseReservationDateTime(reservation.getStartDateTime());
+            if (start == null || now.isBefore(start.plusMinutes(30))) continue;
+
+            ParkingSlot slot = findStoredSlot(reservation.getSlotNumber());
+            boolean safeToRelease = isSlotHeldByReservation(slot, reservation)
+                    && !slot.checkAvailability()
+                    && !hasActiveParkingRecordForSlot(slot.getSlotNumber())
+                    && !hasOtherOverlappingActiveReservation(reservation, now);
+            Reservation noShowReservation = reservation.copy();
+            noShowReservation.markNoShow(now);
+            try {
+                accountRepository.updateVisitorReservation(noShowReservation);
+            } catch (SQLException ex) {
+                throw new DatabaseException("Unable to record the Visitor no-show.", ex);
+            }
+            if (safeToRelease) {
+                slot.clearAssignments();
+                slot.updateAvailability(true);
+            }
+            reservation.markNoShow(now);
+            processed++;
+        }
+        return processed;
+    }
+
+    private boolean isSlotHeldByReservation(ParkingSlot slot, Reservation reservation) {
+        return slot != null && reservation != null
+                && reservation.getReservationId().equals(slot.getAssignedReservationId())
+                && reservation.getRequesterId().equals(slot.getAssignedVisitorId());
+    }
+
+    private boolean restoreVisitorSlotAssignment(ParkingSlot slot, Reservation reservation) {
+        if (slot == null || reservation == null
+                || reservation.getRequesterRole() != UserType.VISITOR
+                || !"Approved".equalsIgnoreCase(reservation.getStatus())
+                || !"Visitor".equalsIgnoreCase(slot.getZoneType())
+                || reservation.getSlotNumber() == null
+                || !reservation.getSlotNumber().equalsIgnoreCase(slot.getSlotNumber())
+                || hasOtherOverlappingActiveReservation(reservation, LocalDateTime.now())) {
+            return false;
+        }
+        slot.setAssignedVisitorId(reservation.getRequesterId());
+        slot.setAssignedReservationId(reservation.getReservationId());
+        slot.updateAvailability(false);
+        return true;
+    }
+
+    private boolean hasOtherOverlappingActiveReservation(Reservation reservation, LocalDateTime now) {
+        LocalDateTime start = parseReservationDateTime(reservation.getStartDateTime());
+        LocalDateTime end = parseReservationDateTime(reservation.getEndDateTime());
+        if (start == null || end == null) return true;
+        for (Reservation other : reservations) {
+            if (other == reservation || other.getSlotNumber() == null
+                    || !other.getSlotNumber().equalsIgnoreCase(reservation.getSlotNumber())
+                    || !isActiveReservation(other, now)) continue;
+            LocalDateTime otherStart = parseReservationDateTime(other.getStartDateTime());
+            LocalDateTime otherEnd = parseReservationDateTime(other.getEndDateTime());
+            if (otherStart != null && otherEnd != null && windowsOverlap(start, end, otherStart, otherEnd)) return true;
+        }
+        return false;
+    }
+
+    private boolean hasActiveParkingRecordForSlot(String slotNumber) {
+        for (ParkingRecord record : records) {
+            if (record.getSlotNumber().equalsIgnoreCase(slotNumber) && record.getExitTime() == null) return true;
+        }
+        return false;
+    }
+
+    private boolean hasOtherActiveParkingRecordForSlot(String slotNumber, ParkingRecord exceptRecord) {
+        for (ParkingRecord record : records) {
+            if (record != exceptRecord && record.getSlotNumber().equalsIgnoreCase(slotNumber)
+                    && record.getExitTime() == null) return true;
+        }
+        return false;
+    }
+
+    private ParkingRecord findActiveVisitorRecord(Reservation reservation) {
+        for (int i = records.size() - 1; i >= 0; i--) {
+            ParkingRecord record = records.get(i);
+            if (record.getSlotNumber().equalsIgnoreCase(reservation.getSlotNumber())
+                    && reservation.getRequesterId().equals(record.getVisitorId())
+                    && reservation.getReservationId().equals(record.getReservationId())
+                    && record.getExitTime() == null) return record;
+        }
+        return null;
+    }
+
+    public String releaseSlot(String slotNumber) {
+        if (currentUser == null) return "Not logged in.";
+        UserType role = currentUser.getUserType();
+        if (role == UserType.VISITOR) {
+            return "Visitors are not allowed to release slots.";
+        }
+
+        ParkingSlot slot = findStoredSlot(slotNumber);
+        if (!canAccessZone(slot) && role != UserType.PARKING_ADMINISTRATOR) return "Slot not found.";
+        if (slot == null) return "Slot not found.";
+
+        if (slot.getAssignedVisitorId() != null) {
+            return "Visitor reservations must be completed with the Administrator's departure action.";
+        }
+
+        boolean isAdmin = role == UserType.PARKING_ADMINISTRATOR;
+        if (!isAdmin && !isHolder(slot, currentUser.getUserId())) {
+            return "You can only release your own slot.";
+        }
+
+        LocalDateTime now = LocalDateTime.now();
+        ParkingRecord activeRecord = findActiveParkingRecordForRelease(slot, isAdmin);
+        if (activeRecord != null) {
+            try {
+                accountRepository.recordParkingExit(activeRecord.getRecordId(), slot.getSlotNumber(),
+                        activeRecord.getVisitorId(), now);
+            } catch (SQLException ex) {
+                throw new DatabaseException("Unable to record the parking exit.", ex);
+            }
+        }
+        String holderId = holderIdOf(slot);
+        if (holderId != null) {
+            endApprovedReservations(slot, holderId, now);
+        }
+
+        if (slot.getAssignedStudentId() != null) {
+            Student st = findStudentById(slot.getAssignedStudentId());
+            if (st != null) st.clearAssignedSlot();
+        }
+        if (slot.getAssignedPersonnelId() != null) {
+            SchoolPersonnel sp = findPersonnelById(slot.getAssignedPersonnelId());
+            if (sp != null) {
+                sp.setAssignedSlotNumber(null);
+                if (slot.getSlotNumber().equalsIgnoreCase(sp.viewReservedSlot())) {
+                    sp.clearReservedSlot();
+                }
+            }
+        }
+
+        slot.clearAssignments();
+        slot.updateAvailability(true);
+
+        if (activeRecord != null) activeRecord.recordExit(now);
+        return "OK";
+    }
+
+    private ParkingRecord findActiveParkingRecordForRelease(ParkingSlot slot, boolean isAdmin) {
+        for (int i = records.size() - 1; i >= 0; i--) {
+            ParkingRecord record = records.get(i);
+            if (!record.getSlotNumber().equalsIgnoreCase(slot.getSlotNumber())
+                    || record.getExitTime() != null) continue;
+            if (isAdmin || currentUser.getUserId().equals(record.getVisitorId())) return record;
+        }
+        return null;
+    }
+
+    private String holderIdOf(ParkingSlot slot) {
+        if (slot.getAssignedVisitorId() != null) return slot.getAssignedVisitorId();
+        if (slot.getAssignedPersonnelId() != null) return slot.getAssignedPersonnelId();
+        return slot.getAssignedStudentId();
+    }
+
+    private void endApprovedReservations(ParkingSlot slot, String holderId, LocalDateTime now) {
+        for (Reservation r : reservations) {
+            if (!"Approved".equalsIgnoreCase(r.getStatus())) continue;
+            if (!r.getSlotNumber().equalsIgnoreCase(slot.getSlotNumber())) continue;
+            if (!holderId.equals(r.getRequesterId())) continue;
+
+            LocalDateTime start = parseReservationDateTime(r.getStartDateTime());
+            Reservation endedReservation = r.copy();
+            if (start != null && !start.isAfter(now)) {
+                endedReservation.complete();
+            } else {
+                endedReservation.cancel();
+            }
+            if (r.getRequesterRole() == UserType.VISITOR) {
+                try {
+                    accountRepository.updateVisitorReservation(endedReservation);
+                } catch (SQLException ex) {
+                    throw new DatabaseException("Unable to finish the Visitor reservation.", ex);
+                }
+            }
+            if (start != null && !start.isAfter(now)) r.complete();
+            else r.cancel();
+        }
+    }
+
+    private boolean isHolder(ParkingSlot slot, String userId) {
+        if (userId == null) return false;
+        if (userId.equals(slot.getAssignedStudentId()) || userId.equals(slot.getAssignedPersonnelId())
+                || userId.equals(slot.getAssignedVisitorId())) return true;
+        if (currentUser != null && userId.equals(currentUser.getUserId())) {
+            if (currentUser.getUserType() == UserType.STUDENT)
+                return currentUser.getStudentId().equals(slot.getAssignedStudentId());
+            if (currentUser.getUserType() == UserType.SCHOOL_PERSONNEL)
+                return currentUser.getPersonnelId().equals(slot.getAssignedPersonnelId());
+        }
+        return false;
+    }
+
+    private Student findStudentById(String studentId) {
+        for (Student st : students.values()) {
+            if (st.getStudentId().equals(studentId)) return st;
+        }
+        return null;
+    }
+
+    private SchoolPersonnel findPersonnelById(String personnelId) {
+        for (SchoolPersonnel sp : personnelMap.values()) {
+            if (sp.getPersonnelId().equals(personnelId)) return sp;
+        }
+        return null;
+    }
+
+    private Visitor findVisitorById(String visitorId) {
+            for (Visitor v : visitors.values()) {
+            if (v.getVisitorId().equals(visitorId)) return v;
+        }
+        return null;
+    }
+
+    public String getSlotHolderDisplay(ParkingSlot slot) {
+        if (slot == null || !canAccessZone(slot)) return "-";
+        if (slot.getAssignedStudentId() != null) {
+            Student st = findStudentById(slot.getAssignedStudentId());
+            String name = st != null ? st.getName() : "Unknown";
+            return name + " (" + slot.getAssignedStudentId() + ") - Student";
+        }
+        if (slot.getAssignedPersonnelId() != null) {
+            SchoolPersonnel sp = findPersonnelById(slot.getAssignedPersonnelId());
+            String name = sp != null ? sp.getName() : "Unknown";
+            return name + " (" + slot.getAssignedPersonnelId() + ") - School Personnel";
+        }
+        if (slot.getAssignedVisitorId() != null) {
+            Visitor v = findVisitorById(slot.getAssignedVisitorId());
+            String name = v != null ? v.getName() : "Unknown";
+            return name + " (" + slot.getAssignedVisitorId() + ") - Visitor";
+        }
+        return "-";
+    }
+
+    public String addSlot(String slotNumber, String slotType, String zoneType) {
+        if (currentUser == null || currentUser.getUserType() != UserType.PARKING_ADMINISTRATOR) {
+            return "Only Parking Administrators can add slots.";
+        }
+        if (isBlank(slotNumber)) {
+            return "Slot number cannot be empty.";
+        }
+        if (isBlank(slotType)) {
+            return "Slot type cannot be empty.";
+        }
+        if (isBlank(zoneType)) {
+            return "Zone type cannot be empty.";
+        }
+        String normalizedZone = normalizeZoneType(zoneType);
+        if (normalizedZone == null) {
+            return "Invalid zone type. Allowed zones: Student, School Personnel, Visitor.";
+        }
+        String normalizedSlotNumber = slotNumber.trim().toUpperCase(Locale.ROOT);
+        String namingError = slotNameValidationError(normalizedSlotNumber, normalizedZone);
+        if (namingError != null) return namingError;
+        if (findStoredSlot(normalizedSlotNumber) != null) {
+            return "Slot " + normalizedSlotNumber + " already exists.";
+        }
+        slots.add(new ParkingSlot(normalizedSlotNumber, slotType.trim(), normalizedZone, true));
+        return "OK";
+    }
+
+    public String updateSlot(String slotNumber, String slotType, String zoneType) {
+        if (currentUser == null || currentUser.getUserType() != UserType.PARKING_ADMINISTRATOR) return "Only Parking Administrators can edit slots.";
+        ParkingSlot slot = findStoredSlot(slotNumber);
+        if (slot == null) return "Slot not found.";
+        if (isSlotProtected(slot)) return "This slot is occupied, assigned, or involved in an active reservation and cannot be edited.";
+        if (isBlank(slotType)) return "Slot type cannot be empty.";
+        String normalizedZone = normalizeZoneType(zoneType);
+        if (normalizedZone == null) return "Choose Student, School Personnel, or Visitor for the zone.";
+        if (!normalizedZone.equalsIgnoreCase(slot.getZoneType())
+                && slotNameValidationError(slot.getSlotNumber(), normalizedZone) != null) {
+            return "Changing the zone would make the existing slot name inconsistent. Existing slots are not renamed automatically; add a correctly named slot for the new zone.";
+        }
+        slot.setSlotType(slotType.trim());
+        slot.setZoneType(normalizedZone);
+        return "OK";
+    }
+
+    public String deleteSlot(String slotNumber) {
+        if (currentUser == null || currentUser.getUserType() != UserType.PARKING_ADMINISTRATOR) return "Only Parking Administrators can delete slots.";
+        ParkingSlot slot = findStoredSlot(slotNumber);
+        if (slot == null) return "Slot not found.";
+        if (isSlotProtected(slot)) return "This slot is occupied, assigned, or involved in an active reservation and cannot be deleted.";
+        slots.remove(slot);
+        return "OK";
+    }
+
+    private boolean isSlotProtected(ParkingSlot slot) {
+        if (slot == null) return true;
+        if (!slot.checkAvailability() || slot.getAssignedStudentId() != null
+                || slot.getAssignedPersonnelId() != null || slot.getAssignedVisitorId() != null
+                || slot.getAssignedReservationId() != null
+                || hasActiveParkingRecordForSlot(slot.getSlotNumber())) return true;
+        LocalDateTime now = LocalDateTime.now();
+        for (Reservation reservation : reservations) {
+            if (reservation.getSlotNumber() != null
+                    && reservation.getSlotNumber().equalsIgnoreCase(slot.getSlotNumber())
+                    && isActiveReservation(reservation, now)) return true;
+        }
+        return false;
+    }
+
+    private String slotNameValidationError(String slotNumber, String zoneType) {
+        if (isBlank(slotNumber)) return "Slot name cannot be empty.";
+        if (!slotNumber.equals(slotNumber.trim())
+                || !slotNumber.equals(slotNumber.toUpperCase(Locale.ROOT))) {
+            return "Use the uppercase slot-name format with no extra spaces (for example, S-01).";
+        }
+        String normalizedZone = normalizeZoneType(zoneType);
+        if (normalizedZone == null) return "Choose Student, School Personnel, or Visitor for the zone.";
+        String prefix = "Student".equals(normalizedZone) ? "S"
+                : "School Personnel".equals(normalizedZone) ? "P" : "V";
+        if (!slotNumber.matches(prefix + "-(0[1-9]|[1-9][0-9])")) {
+            return "Use the correct zone prefix and a two-digit number: " + prefix + "-01, " + prefix + "-02, and so on.";
+        }
+        return null;
+    }
+
+    private String normalizeZoneType(String zoneType) {
+        if (zoneType == null) return null;
+        String trimmed = zoneType.trim();
+        if ("Student".equalsIgnoreCase(trimmed)) return "Student";
+        if ("School Personnel".equalsIgnoreCase(trimmed)) return "School Personnel";
+        if ("Visitor".equalsIgnoreCase(trimmed)) return "Visitor";
+        return null;
+    }
+
+    private static final int ADDITIONAL_VEHICLE_FEE = 1500;
+    private static final int EXPIRED_RENEWAL_FEE = 1000;
+    private static final int MAX_RECEIPT_BYTES = 10 * 1024 * 1024;
+
+    /** Returns the current account's new-registration fee; -1 when the role cannot register vehicles. */
+    public int getVehicleRegistrationFee() {
+        if (!isVehicleOwnerRole()) return -1;
+        int count = 0;
+        for (Vehicle vehicle : vehicles) if (currentUser.getUserId().equals(vehicle.getOwnerId())) count++;
+        return count == 0 ? 0 : ADDITIONAL_VEHICLE_FEE;
+    }
+
+    public int getVehicleRegistrationFee(String plateNumber) {
+        if (!isVehicleOwnerRole()) return -1;
+        if (!isBlank(plateNumber)) {
+            for (Vehicle vehicle : vehicles) {
+                if (currentUser.getUserId().equals(vehicle.getOwnerId())
+                        && vehicle.getPlateNumber().equalsIgnoreCase(plateNumber.trim())
+                        && "REJECTED".equalsIgnoreCase(vehicle.getRegistrationStatus())) {
+                    VehicleApplication previous = latestApplicationForVehicle(vehicle.getVehicleId());
+                    if (previous != null && "REGISTRATION".equals(previous.getApplicationType())) return previous.getFeeAmount();
+                }
+            }
+        }
+        return getVehicleRegistrationFee();
+    }
+
+    /** Returns the renewal fee for a vehicle owned by the signed-in user; -1 when unavailable. */
+    public int getVehicleRenewalFee(String vehicleId) {
+        Vehicle vehicle = findOwnedVehicle(vehicleId);
+        if (vehicle == null || !("APPROVED".equalsIgnoreCase(vehicle.getRegistrationStatus())
+                || "EXPIRED".equalsIgnoreCase(vehicle.getRegistrationStatus()))) return -1;
+        return vehicle.isExpired() ? EXPIRED_RENEWAL_FEE : 0;
+    }
+
+    public String submitVehicleRegistration(String fullName, String identificationNumber,
+                                            String programOrDepartment, String vehicleType, String plateNumber) {
+        if (!isVehicleOwnerRole()) return currentUser == null ? "Not logged in." : "Only Students and School Personnel can register vehicles.";
+        if (isBlank(fullName) || isBlank(identificationNumber) || isBlank(programOrDepartment)
+                || isBlank(vehicleType) || isBlank(plateNumber)) {
+            return "Complete the owner, identification, program/department, vehicle type, and plate fields.";
+        }
+        String normalizedPlate = plateNumber.trim().toUpperCase();
+        Vehicle existingOwned = null;
+        for (Vehicle existing : vehicles) {
+            if (!existing.getPlateNumber().equalsIgnoreCase(normalizedPlate)) continue;
+            if (!currentUser.getUserId().equals(existing.getOwnerId())) return "That plate number is already registered.";
+            if (!"REJECTED".equalsIgnoreCase(existing.getRegistrationStatus())) {
+                return "This plate is already registered. Choose the vehicle and submit a renewal if needed.";
+            }
+            existingOwned = existing;
+        }
+
+        int fee = getVehicleRegistrationFee();
+        if (existingOwned != null) {
+            VehicleApplication previous = latestApplicationForVehicle(existingOwned.getVehicleId());
+            if (previous != null && "REGISTRATION".equals(previous.getApplicationType())) fee = previous.getFeeAmount();
+        }
+        String vehicleId;
+        Vehicle vehicle;
+        if (existingOwned != null) {
+            vehicle = existingOwned;
+            vehicleId = vehicle.getVehicleId();
+            vehicle.setVehicleType(vehicleType.trim());
+            vehicle.setRegistrationStatus("PENDING");
+            vehicle.setApprovalDate(null);
+            vehicle.setExpirationDate(null);
+            vehicle.setRejectionReason("");
+            vehicle.setPaymentStatus(fee == 0 ? "NOT_REQUIRED" : "NOT_SUBMITTED");
+        } else {
+            vehicleId = "VEH-" + vehicleCounter++;
+            vehicle = new Vehicle(vehicleId, normalizedPlate, vehicleType.trim(), currentUser.getUserType().getLabel(),
+                    currentUser.getUserId(), null, "PENDING", null, "", fee == 0 ? "NOT_REQUIRED" : "NOT_SUBMITTED");
+            vehicles.add(vehicle);
+        }
+        VehicleApplication application = new VehicleApplication(nextVehicleApplicationId(), vehicleId,
+                currentUser.getUserId(), "REGISTRATION", fullName.trim(), identificationNumber.trim(),
+                programOrDepartment.trim(), vehicleType.trim(), normalizedPlate, fee);
+        vehicleApplications.add(application);
+        return "OK";
+    }
+
+    /** Legacy signature retained for source compatibility. New submissions must provide all required registration details. */
+    public String registerVehicle(String plateNumber, String vehicleType, String stickerCategory, String ownerId, LocalDate expirationDate) {
+        if (currentUser == null) return "Not logged in.";
+        if (currentUser.getUserType() == UserType.VISITOR) return "Visitors provide vehicle details when requesting a reservation.";
+        return "Use the vehicle registration form and complete the required owner and identification fields.";
+    }
+
+    public String submitVehicleRenewal(String vehicleId, String fullName, String identificationNumber,
+                                       String programOrDepartment, String vehicleType, String plateNumber) {
+        if (!isVehicleOwnerRole()) return currentUser == null ? "Not logged in." : "Only Students and School Personnel can renew vehicles.";
+        Vehicle vehicle = findOwnedVehicle(vehicleId);
+        if (vehicle == null) return "Vehicle not found or it does not belong to your account.";
+        String currentStatus = vehicle.getRegistrationStatus();
+        if (!"APPROVED".equalsIgnoreCase(currentStatus) && !"EXPIRED".equalsIgnoreCase(currentStatus)) {
+            return "Only an approved or expired vehicle can be renewed.";
+        }
+        if (isBlank(fullName) || isBlank(identificationNumber) || isBlank(programOrDepartment)
+                || isBlank(vehicleType) || isBlank(plateNumber)) {
+            return "Complete all required renewal form fields.";
+        }
+        for (VehicleApplication existing : vehicleApplications) {
+            if (existing.getVehicleId().equals(vehicleId)
+                    && "RENEWAL".equals(existing.getApplicationType())
+                    && "PENDING".equalsIgnoreCase(existing.getStatus())) {
+                return "A renewal for this vehicle is already awaiting review.";
+            }
+        }
+        String normalizedPlate = plateNumber.trim().toUpperCase();
+        for (Vehicle other : vehicles) {
+            if (!other.getVehicleId().equals(vehicleId) && other.getPlateNumber().equalsIgnoreCase(normalizedPlate)) {
+                return "That plate number is already registered.";
+            }
+        }
+        int fee = vehicle.isExpired() ? EXPIRED_RENEWAL_FEE : 0;
+        vehicleApplications.add(new VehicleApplication(nextVehicleApplicationId(), vehicleId,
+                currentUser.getUserId(), "RENEWAL", fullName.trim(), identificationNumber.trim(),
+                programOrDepartment.trim(), vehicleType.trim(), normalizedPlate, fee));
+        return "OK";
+    }
+
+    private boolean isVehicleOwnerRole() {
+        return currentUser != null && (currentUser.getUserType() == UserType.STUDENT
+                || currentUser.getUserType() == UserType.SCHOOL_PERSONNEL);
+    }
+
+    private String nextVehicleApplicationId() { return "VAPP-" + vehicleApplicationCounter++; }
+
+    private Vehicle findOwnedVehicle(String vehicleId) {
+        if (!isVehicleOwnerRole() || isBlank(vehicleId)) return null;
+        for (Vehicle vehicle : vehicles) {
+            if (vehicle.getVehicleId().equalsIgnoreCase(vehicleId)
+                    && currentUser.getUserId().equals(vehicle.getOwnerId())) return vehicle;
+        }
+        return null;
+    }
+
+    private Vehicle findStoredVehicle(String vehicleId) {
+        if (isBlank(vehicleId)) return null;
+        for (Vehicle vehicle : vehicles) if (vehicle.getVehicleId().equalsIgnoreCase(vehicleId)) return vehicle;
+        return null;
+    }
+
+    private VehicleApplication findStoredApplication(String applicationId) {
+        if (isBlank(applicationId)) return null;
+        for (VehicleApplication application : vehicleApplications) {
+            if (application.getApplicationId().equalsIgnoreCase(applicationId)) return application;
+        }
+        return null;
+    }
+
+    private VehicleApplication latestApplicationForVehicle(String vehicleId) {
+        VehicleApplication latest = null;
+        for (VehicleApplication application : vehicleApplications) {
+            if (!application.getVehicleId().equals(vehicleId)) continue;
+            if (latest == null || application.getSubmittedAt().isAfter(latest.getSubmittedAt())) latest = application;
+        }
+        return latest;
+    }
+
+    private boolean canManageApplication(VehicleApplication application) {
+        return application != null && currentUser != null
+                && (currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR
+                || currentUser.getUserId().equals(application.getOwnerId()));
+    }
+
+    public List<VehicleApplication> getVehicleApplications() {
+        if (currentUser == null || currentUser.getUserType() == UserType.VISITOR) return Collections.emptyList();
+        try {
+            List<VehicleApplication> persisted = currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR
+                    ? accountRepository.findAllApplications()
+                    : accountRepository.findApplicationsForOwner(currentUser.getUserId());
+            Map<String, VehicleApplication> visible = new HashMap<>();
+            for (VehicleApplication application : persisted)
+                visible.put(application.getApplicationId(), application.copy());
+            if (currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR) {
+                for (VehicleApplication application : vehicleApplications)
+                    visible.putIfAbsent(application.getApplicationId(), application.copy());
+            }
+            return Collections.unmodifiableList(new ArrayList<>(visible.values()));
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to load vehicle applications.", ex);
+        }
+    }
+
+    public VehicleApplication getLatestVehicleApplication(String vehicleId) {
+        Vehicle vehicle = findStoredVehicle(vehicleId);
+        if (vehicle == null || currentUser == null
+                || (currentUser.getUserType() != UserType.PARKING_ADMINISTRATOR
+                && !currentUser.getUserId().equals(vehicle.getOwnerId()))) return null;
+        VehicleApplication latest = latestApplicationForVehicle(vehicleId);
+        return latest == null ? null : latest.copy();
+    }
+
+    public String submitVehiclePayment(String applicationId, String paymentMethod,
+                                       String referenceNumber, byte[] receiptImage) {
+        VehicleApplication application = findStoredApplication(applicationId);
+        if (!canManageApplication(application) || currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR) {
+            return "Application not found or you do not have permission to submit payment.";
+        }
+        if (!"PENDING".equalsIgnoreCase(application.getStatus())) return "This application is no longer pending.";
+        if (application.getFeeAmount() <= 0) return "This application does not require payment.";
+        if (!"NOT_SUBMITTED".equalsIgnoreCase(application.getPaymentStatus())
+                && !"REJECTED".equalsIgnoreCase(application.getPaymentStatus())) {
+            return "Payment is already awaiting verification or has been verified.";
+        }
+        if (!List.of("GCash", "Maya", "Bank Transfer", "Cash/Cashier").contains(paymentMethod)) {
+            return "Choose GCash, Maya, Bank Transfer, or Cash/Cashier.";
+        }
+        if (isBlank(referenceNumber)) return "Enter the transaction reference number or OR number.";
+        if (receiptImage == null || receiptImage.length == 0) return "A receipt image is required.";
+        if (receiptImage.length > MAX_RECEIPT_BYTES) return "The receipt image must be 10 MB or smaller.";
+        try {
+            if (ImageIO.read(new ByteArrayInputStream(receiptImage)) == null) return "Choose a valid PNG or JPEG receipt image.";
+        } catch (IOException ex) {
+            return "The receipt image could not be read. Choose another image.";
+        }
+        application.setPayment(paymentMethod, referenceNumber.trim(), receiptImage);
+        Vehicle vehicle = findStoredVehicle(application.getVehicleId());
+        if (vehicle != null) vehicle.setPaymentStatus("PENDING_VERIFICATION");
+        return "OK";
+    }
+
+    public String verifyVehiclePayment(String applicationId) {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return "Only Parking Administrators can verify payments.";
+        VehicleApplication application = findStoredApplication(applicationId);
+        if (application == null) return "Application not found.";
+        if (!"PENDING".equalsIgnoreCase(application.getStatus())) return "This application is no longer pending.";
+        if (!"PENDING_VERIFICATION".equalsIgnoreCase(application.getPaymentStatus())) return "No payment is awaiting verification.";
+        application.setPaymentStatus("VERIFIED");
+        Vehicle vehicle = findStoredVehicle(application.getVehicleId());
+        if (vehicle != null) vehicle.setPaymentStatus("VERIFIED");
+        return "OK";
+    }
+
+    public String rejectVehiclePayment(String applicationId, String reason) {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return "Only Parking Administrators can reject payments.";
+        VehicleApplication application = findStoredApplication(applicationId);
+        if (application == null) return "Application not found.";
+        if (!"PENDING_VERIFICATION".equalsIgnoreCase(application.getPaymentStatus())) return "No payment is awaiting verification.";
+        if (isBlank(reason)) return "Enter a reason so the owner can correct and resubmit the payment.";
+        application.setPaymentStatus("REJECTED");
+        application.setPaymentRejectionReason(reason.trim());
+        Vehicle vehicle = findStoredVehicle(application.getVehicleId());
+        if (vehicle != null) vehicle.setPaymentStatus("REJECTED");
+        return "OK";
+    }
+
+    public byte[] getVehiclePaymentProof(String applicationId) {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return null;
+        VehicleApplication application = findStoredApplication(applicationId);
+        return application == null ? null : application.getReceiptImage();
+    }
+
+    public String approveVehicleApplication(String applicationId) {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return "Only Parking Administrators can approve vehicle applications.";
+        VehicleApplication application = findStoredApplication(applicationId);
+        if (application == null) return "Application not found.";
+        if (isInitialRegistration(application)) {
+            return "Approve the account and initial vehicle together from Registered Users.";
+        }
+        if (!"PENDING".equalsIgnoreCase(application.getStatus())) return "This application is already " + application.getStatus() + ".";
+        if (application.getFeeAmount() > 0 && !"VERIFIED".equalsIgnoreCase(application.getPaymentStatus())) {
+            return "Verify the required payment before approving this application.";
+        }
+        Vehicle vehicle = findStoredVehicle(application.getVehicleId());
+        if (vehicle == null) return "Vehicle record not found.";
+        if ("REGISTRATION".equals(application.getApplicationType())
+                && !"PENDING".equalsIgnoreCase(vehicle.getRegistrationStatus())) return "Vehicle registration is not pending.";
+        if ("RENEWAL".equals(application.getApplicationType())
+                && !"APPROVED".equalsIgnoreCase(vehicle.getRegistrationStatus())
+                && !"EXPIRED".equalsIgnoreCase(vehicle.getRegistrationStatus())) return "Only an approved or expired vehicle can be renewed.";
+
+        vehicle.setPlateNumber(application.getPlateNumber());
+        vehicle.setVehicleType(application.getVehicleType());
+        vehicle.setRegistrationStatus("APPROVED");
+        vehicle.setApprovalDate(LocalDate.now());
+        vehicle.setExpirationDate(LocalDate.now().plusMonths(5));
+        vehicle.setRejectionReason("");
+        vehicle.setPaymentStatus(application.getFeeAmount() == 0 ? "NOT_REQUIRED" : "VERIFIED");
+        application.setStatus("APPROVED");
+        vehicleReminders.removeIf(reminder -> reminder.getVehicleId().equals(vehicle.getVehicleId()));
+        return "OK";
+    }
+
+    public String rejectVehicleApplication(String applicationId, String reason) {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return "Only Parking Administrators can reject vehicle applications.";
+        VehicleApplication application = findStoredApplication(applicationId);
+        if (application == null) return "Application not found.";
+        if (isInitialRegistration(application)) {
+            return "Reject the account and initial vehicle together from Registered Users.";
+        }
+        if (!"PENDING".equalsIgnoreCase(application.getStatus())) return "This application is already " + application.getStatus() + ".";
+        if (isBlank(reason)) return "A rejection reason is required.";
+        application.setStatus("REJECTED");
+        application.setRejectionReason(reason.trim());
+        if ("REGISTRATION".equals(application.getApplicationType())) {
+            Vehicle vehicle = findStoredVehicle(application.getVehicleId());
+            if (vehicle != null) {
+                vehicle.setRegistrationStatus("REJECTED");
+                vehicle.setRejectionReason(reason.trim());
+            }
+        }
+        return "OK";
+    }
+
+    public String remindVehicleExpiry(String vehicleId) {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return "Only Parking Administrators can send expiration reminders.";
+        Vehicle vehicle = findStoredVehicle(vehicleId);
+        if (vehicle == null || !vehicle.isApprovedAndValid()) return "Only an approved, unexpired vehicle can receive an expiration reminder.";
+        long daysUntilExpiry = java.time.temporal.ChronoUnit.DAYS.between(LocalDate.now(), vehicle.getExpirationDate());
+        if (daysUntilExpiry < 0 || daysUntilExpiry > 7) return "Reminders can be sent during the seven days before expiration.";
+        LocalDate today = LocalDate.now();
+        for (VehicleReminder reminder : vehicleReminders) {
+            if (reminder.isManual() && reminder.getVehicleId().equals(vehicleId)
+                    && reminder.getCreatedAt().toLocalDate().equals(today)) return "A reminder was already sent today.";
+        }
+        String message = "Registration for " + vehicle.getPlateNumber() + " expires on " + vehicle.getExpirationDate() + ". Please submit a renewal.";
+        vehicleReminders.add(new VehicleReminder(vehicleId, vehicle.getOwnerId(), vehicle.getPlateNumber(), message, true));
+        return "OK";
+    }
+
+    public String getVehicleReminderMessage() {
+        if (currentUser == null || currentUser.getUserType() == UserType.VISITOR) return null;
+        processAutomaticVehicleReminders();
+        for (int i = vehicleReminders.size() - 1; i >= 0; i--) {
+            VehicleReminder reminder = vehicleReminders.get(i);
+            if (currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR
+                    || currentUser.getUserId().equals(reminder.getOwnerId())) return reminder.getMessage();
+        }
+        return null;
+    }
+
+    private void processAutomaticVehicleReminders() {
+        LocalDate today = LocalDate.now();
+        for (Vehicle vehicle : vehicles) {
+            if (!vehicle.isApprovedAndValid() || vehicle.getExpirationDate() == null) continue;
+            long daysUntilExpiry = java.time.temporal.ChronoUnit.DAYS.between(today, vehicle.getExpirationDate());
+            if (daysUntilExpiry < 0 || daysUntilExpiry > 7 || hasReminderForVehicle(vehicle.getVehicleId())) continue;
+            String message = "Registration for " + vehicle.getPlateNumber() + " expires in " + daysUntilExpiry
+                    + " day" + (daysUntilExpiry == 1 ? "" : "s") + " on " + vehicle.getExpirationDate() + ". Please submit a renewal.";
+            vehicleReminders.add(new VehicleReminder(vehicle.getVehicleId(), vehicle.getOwnerId(), vehicle.getPlateNumber(), message, false));
+        }
+    }
+
+    private boolean hasReminderForVehicle(String vehicleId) {
+        for (VehicleReminder reminder : vehicleReminders) {
+            if (reminder.getVehicleId().equals(vehicleId)) return true;
+        }
+        return false;
+    }
+
+    private String validateVehicleAccessForParking() {
+        if (!isVehicleOwnerRole()) return "Only Students and School Personnel can park through this action.";
+        if (isCurrentUser(UserType.STUDENT) || isCurrentUser(UserType.SCHOOL_PERSONNEL)) {
+            UserAccount account = findAccount(currentUser.getName());
+            if (account != null && "PENDING".equalsIgnoreCase(account.getRegistrationStatus())) {
+                return "Your " + currentUser.getUserType().getLabel() + " registration is awaiting Parking Administrator approval.";
+            }
+            if (account != null && "REJECTED".equalsIgnoreCase(account.getRegistrationStatus())) {
+                return "Your " + currentUser.getUserType().getLabel() + " registration was rejected. Administrator reason: "
+                        + account.getRegistrationRejectionReason();
+            }
+        }
+        boolean hasVehicle = false;
+        boolean expired = false;
+        boolean pending = false;
+        String rejection = null;
+        for (Vehicle vehicle : vehicles) {
+            if (!currentUser.getUserId().equals(vehicle.getOwnerId())) continue;
+            hasVehicle = true;
+            if (vehicle.isApprovedAndValid()) return null;
+            if (vehicle.isExpired()) expired = true;
+            if ("PENDING".equalsIgnoreCase(vehicle.getRegistrationStatus())) pending = true;
+            if ("REJECTED".equalsIgnoreCase(vehicle.getRegistrationStatus())) rejection = vehicle.getRejectionReason();
+        }
+        if (!hasVehicle) return "Register a vehicle and wait for Administrator approval before using parking slots.";
+        if (expired) return "Your vehicle registration has expired. Submit a renewal and wait for Administrator approval before parking.";
+        if (pending) return "Your vehicle registration is pending Administrator approval. You cannot park until it is approved.";
+        if (rejection != null && !rejection.isBlank()) return "Your vehicle registration was rejected: " + rejection;
+        return "An approved, unexpired vehicle is required before using parking slots.";
+    }
+
+    public boolean hasApprovedVehicleForCurrentUser() {
+        if (!isVehicleOwnerRole()) return false;
+        if (isCurrentUser(UserType.STUDENT)) {
+            UserAccount account = findAccount(currentUser.getName());
+            if (account == null || !"APPROVED".equalsIgnoreCase(account.getRegistrationStatus())) return false;
+        }
+        for (Vehicle vehicle : vehicles) {
+            if (currentUser.getUserId().equals(vehicle.getOwnerId()) && vehicle.isApprovedAndValid()) return true;
+        }
+        return false;
+    }
+
+    /** An expired owner with an active session may still view the session to release it. */
+    public boolean canAccessParkingSlotsForCurrentUser() {
+        if (isCurrentUser(UserType.STUDENT)) {
+            UserAccount account = findAccount(currentUser.getName());
+            if (account == null || !"APPROVED".equalsIgnoreCase(account.getRegistrationStatus())) return false;
+        }
+        if (hasApprovedVehicleForCurrentUser()) return true;
+        return (isCurrentUser(UserType.STUDENT) || isCurrentUser(UserType.SCHOOL_PERSONNEL))
+                && getAssignedSlotForCurrentUser() != null;
+    }
+
+    public String getVehicleAccessMessageForCurrentUser() {
+        return validateVehicleAccessForParking();
+    }
+
+    public List<Vehicle> getVehicles() {
+        if (currentUser == null || currentUser.getUserType() == UserType.VISITOR) return Collections.emptyList();
+        try {
+            List<Vehicle> persisted = currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR
+                    ? accountRepository.findAllVehicles()
+                    : accountRepository.findVehiclesForOwner(currentUser.getUserId());
+            Map<String, Vehicle> visible = new HashMap<>();
+            for (Vehicle vehicle : persisted) visible.put(vehicle.getVehicleId(), vehicle.copy());
+            if (currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR) {
+                for (Vehicle vehicle : vehicles) visible.putIfAbsent(vehicle.getVehicleId(), vehicle.copy());
+            }
+            return Collections.unmodifiableList(new ArrayList<>(visible.values()));
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to load registered vehicles.", ex);
+        }
+    }
+
+    public List<Vehicle> getVehiclesForCurrentUser() {
+        return getVehicles();
+    }
+
+    public String updateVehicle(String vehicleId, String plate, String type, LocalDate expiry) {
+        Vehicle vehicle = findEditableVehicle(vehicleId);
+        if (vehicle == null) return "Vehicle not found or you do not have permission to edit it.";
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return "Vehicle details can be changed only by the Parking Administrator.";
+        if (!"APPROVED".equalsIgnoreCase(vehicle.getRegistrationStatus()) || hasPendingVehicleApplication(vehicleId)) {
+            return "Pending, rejected, or expiring vehicle details must be corrected through registration or renewal review.";
+        }
+        if (isBlank(plate) || isBlank(type) || expiry == null || !expiry.equals(vehicle.getExpirationDate())) {
+            return "Edit the plate or vehicle type only. Expiration dates can change only after an approved renewal.";
+        }
+        for (Vehicle other : vehicles) if (!other.getVehicleId().equals(vehicleId) && other.getPlateNumber().equalsIgnoreCase(plate.trim())) return "That plate number is already registered.";
+        vehicle.setPlateNumber(plate.trim().toUpperCase());
+        vehicle.setVehicleType(type.trim());
+        return "OK";
+    }
+
+    public String deleteVehicle(String vehicleId) {
+        Vehicle vehicle = findEditableVehicle(vehicleId);
+        if (vehicle == null) return "Vehicle not found or you do not have permission to delete it.";
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return "Only the Parking Administrator can remove vehicle records.";
+        for (VehicleApplication application : vehicleApplications) {
+            if (application.getVehicleId().equals(vehicleId)
+                    && ("PENDING".equalsIgnoreCase(application.getStatus())
+                    || "PENDING_VERIFICATION".equalsIgnoreCase(application.getPaymentStatus())
+                    || "REJECTED".equalsIgnoreCase(application.getPaymentStatus()))) {
+                return "This vehicle has an unresolved registration or payment review and cannot be removed.";
+            }
+        }
+        vehicles.remove(vehicle);
+        return "OK";
+    }
+
+    private boolean hasPendingVehicleApplication(String vehicleId) {
+        for (VehicleApplication application : vehicleApplications) {
+            if (application.getVehicleId().equals(vehicleId) && "PENDING".equalsIgnoreCase(application.getStatus())) return true;
+        }
+        return false;
+    }
+
+    public String getVehicleOwnerName(String vehicleId) {
+        Vehicle vehicle = findStoredVehicle(vehicleId);
+        if (vehicle == null || currentUser == null
+                || (currentUser.getUserType() != UserType.PARKING_ADMINISTRATOR
+                && !currentUser.getUserId().equals(vehicle.getOwnerId()))) return "-";
+        for (UserAccount account : accounts.values()) if (account.getUserId().equals(vehicle.getOwnerId())) return account.getFullName();
+        return "Unknown";
+    }
+
+    private Vehicle findEditableVehicle(String vehicleId) {
+        if (currentUser == null || currentUser.getUserType() == UserType.VISITOR || isBlank(vehicleId)) return null;
+        for (Vehicle vehicle : vehicles) {
+            if (vehicle.getVehicleId().equalsIgnoreCase(vehicleId)
+                    && (currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR || currentUser.getUserId().equals(vehicle.getOwnerId()))) return vehicle;
+        }
+        return null;
+    }
+
+    public List<ParkingRecord> getRecords() {
+        if (currentUser == null) return Collections.emptyList();
+        List<ParkingRecord> visible = new ArrayList<>();
+        for (ParkingRecord record : records) {
+            if (currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR
+                    || currentUser.getUserId().equals(record.getVisitorId())) {
+                visible.add(record.copy());
+            }
+        }
+        return Collections.unmodifiableList(visible);
+    }
+
+    private boolean isBlank(String text) {
+        return text == null || text.trim().isEmpty();
+    }
+}
