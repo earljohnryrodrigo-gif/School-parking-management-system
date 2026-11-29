@@ -235,6 +235,223 @@ public final class AccountRepository {
         }
     }
 
+    public void createPersonnelReservation(Reservation reservation) throws SQLException {
+        validatePersonnelReservation(reservation);
+        inTransaction(connection -> {
+            lockPersonnelAccount(connection, reservation.getRequesterId());
+            lockPersonnelSlot(connection, reservation.getSlotNumber());
+            ensureNoActivePersonnelReservation(connection, reservation.getRequesterId(), null);
+            ensureNoPersonnelReservationConflict(connection, reservation, null, false);
+            ensureNoActiveParkingRecord(connection, reservation.getSlotNumber());
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "INSERT INTO reservations (reservation_id, requester_id, requester_role, requester_name, "
+                            + "vehicle_id, slot_number, start_at, end_at, reservation_status) "
+                            + "VALUES (?, ?, 'SCHOOL_PERSONNEL', ?, ?, ?, ?, ?, 'PENDING')")) {
+                statement.setString(1, reservation.getReservationId());
+                statement.setString(2, reservation.getRequesterId());
+                statement.setString(3, reservation.getRequesterName());
+                statement.setString(4, reservation.getVehicleId());
+                statement.setString(5, reservation.getSlotNumber());
+                setTimestamp(statement, 6, reservation.getStartDateTime());
+                setTimestamp(statement, 7, reservation.getEndDateTime());
+                statement.executeUpdate();
+            }
+        });
+    }
+
+    public void approvePersonnelReservation(Reservation reservation, String administratorId)
+            throws SQLException {
+        validatePersonnelReservation(reservation);
+        if (administratorId == null || administratorId.isBlank()) {
+            throw new IllegalArgumentException("An Administrator account is required to approve a reservation.");
+        }
+        inTransaction(connection -> {
+            lockPersonnelAccount(connection, reservation.getRequesterId());
+            lockPersonnelSlot(connection, reservation.getSlotNumber());
+            requirePersonnelReservationStatus(connection, reservation, "PENDING");
+            ensureNoActiveParkingRecord(connection, reservation.getSlotNumber());
+            ensureNoPersonnelReservationConflict(connection, reservation,
+                    reservation.getReservationId(), true);
+            ensureNoActivePersonnelReservation(connection, reservation.getRequesterId(),
+                    reservation.getReservationId());
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "UPDATE reservations SET reservation_status = 'APPROVED', assigned_by = ? "
+                            + "WHERE reservation_id = ? AND requester_id = ? "
+                            + "AND requester_role = 'SCHOOL_PERSONNEL' AND reservation_status = 'PENDING'")) {
+                statement.setString(1, administratorId);
+                statement.setString(2, reservation.getReservationId());
+                statement.setString(3, reservation.getRequesterId());
+                if (statement.executeUpdate() != 1) {
+                    throw new SQLException("The Personnel reservation is no longer pending.");
+                }
+            }
+        });
+    }
+
+    public void rejectPersonnelReservation(Reservation reservation) throws SQLException {
+        validatePersonnelReservation(reservation);
+        if (reservation.getRejectionReason().isBlank()) {
+            throw new IllegalArgumentException("A rejection reason is required.");
+        }
+        inTransaction(connection -> {
+            lockPersonnelAccount(connection, reservation.getRequesterId());
+            requirePersonnelReservationStatus(connection, reservation, "PENDING");
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "UPDATE reservations SET reservation_status = 'REJECTED', rejection_reason = ? "
+                            + "WHERE reservation_id = ? AND requester_id = ? "
+                            + "AND requester_role = 'SCHOOL_PERSONNEL' AND reservation_status = 'PENDING'")) {
+                statement.setString(1, reservation.getRejectionReason());
+                statement.setString(2, reservation.getReservationId());
+                statement.setString(3, reservation.getRequesterId());
+                if (statement.executeUpdate() != 1) {
+                    throw new SQLException("The Personnel reservation is no longer pending.");
+                }
+            }
+        });
+    }
+
+    public void releasePersonnelReservation(String recordId, String slotNumber, String requesterId,
+                                            LocalDateTime exitTime, List<Reservation> endedReservations)
+            throws SQLException {
+        if (slotNumber == null || requesterId == null || exitTime == null || endedReservations == null) {
+            throw new IllegalArgumentException("A slot, requester, exit time, and reservation list are required.");
+        }
+        inTransaction(connection -> {
+            lockPersonnelAccount(connection, requesterId);
+            lockPersonnelSlot(connection, slotNumber);
+            if (recordId != null) {
+                try (PreparedStatement statement = connection.prepareStatement(
+                        "UPDATE parking_records SET exit_time = ? WHERE record_id = ? AND slot_number = ? "
+                                + "AND user_id = ? AND exit_time IS NULL")) {
+                    statement.setTimestamp(1, Timestamp.valueOf(exitTime));
+                    statement.setString(2, recordId);
+                    statement.setString(3, slotNumber);
+                    statement.setString(4, requesterId);
+                    if (statement.executeUpdate() != 1) {
+                        throw new SQLException("The active parking record was not found for exit.");
+                    }
+                }
+            }
+            for (Reservation reservation : endedReservations) {
+                validatePersonnelReservation(reservation);
+                if (!requesterId.equals(reservation.getRequesterId())
+                        || !slotNumber.equalsIgnoreCase(reservation.getSlotNumber())
+                        || !("Completed".equalsIgnoreCase(reservation.getStatus())
+                        || "Cancelled".equalsIgnoreCase(reservation.getStatus()))) {
+                    throw new IllegalArgumentException("The released reservation does not match the Personnel slot.");
+                }
+                try (PreparedStatement statement = connection.prepareStatement(
+                        "UPDATE reservations SET reservation_status = ? WHERE reservation_id = ? "
+                                + "AND requester_id = ? AND requester_role = 'SCHOOL_PERSONNEL' "
+                                + "AND slot_number = ? AND reservation_status = 'APPROVED'")) {
+                    statement.setString(1, databaseReservationStatus(reservation.getStatus()));
+                    statement.setString(2, reservation.getReservationId());
+                    statement.setString(3, requesterId);
+                    statement.setString(4, slotNumber);
+                    if (statement.executeUpdate() != 1) {
+                        throw new SQLException("The Personnel reservation is no longer approved.");
+                    }
+                }
+            }
+        });
+    }
+
+    private void validatePersonnelReservation(Reservation reservation) {
+        if (reservation == null || reservation.getRequesterRole() != UserType.SCHOOL_PERSONNEL
+                || reservation.getReservationId() == null || reservation.getRequesterId() == null
+                || reservation.getSlotNumber() == null || reservation.getVehicleId() == null
+                || reservation.getStartDateTime() == null || reservation.getEndDateTime() == null) {
+            throw new IllegalArgumentException("A complete School Personnel reservation is required.");
+        }
+    }
+
+    private void lockPersonnelAccount(Connection connection, String requesterId) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT user_id FROM user_accounts WHERE user_id = ? "
+                        + "AND user_role = 'SCHOOL_PERSONNEL' FOR UPDATE")) {
+            statement.setString(1, requesterId);
+            try (ResultSet results = statement.executeQuery()) {
+                if (!results.next()) throw new SQLException("School Personnel account was not found.");
+            }
+        }
+    }
+
+    private void lockPersonnelSlot(Connection connection, String slotNumber) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT zone_type, is_active FROM parking_slots WHERE slot_number = ? FOR UPDATE")) {
+            statement.setString(1, slotNumber);
+            try (ResultSet results = statement.executeQuery()) {
+                if (!results.next() || !"School Personnel".equalsIgnoreCase(results.getString("zone_type"))
+                        || !results.getBoolean("is_active")) {
+                    throw new SQLException("The School Personnel parking slot does not exist or is inactive.");
+                }
+            }
+        }
+    }
+
+    private void requirePersonnelReservationStatus(Connection connection, Reservation reservation,
+                                                   String expectedStatus) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT reservation_status, slot_number FROM reservations WHERE reservation_id = ? "
+                        + "AND requester_id = ? AND requester_role = 'SCHOOL_PERSONNEL' FOR UPDATE")) {
+            statement.setString(1, reservation.getReservationId());
+            statement.setString(2, reservation.getRequesterId());
+            try (ResultSet results = statement.executeQuery()) {
+                if (!results.next() || !expectedStatus.equals(results.getString("reservation_status"))
+                        || !reservation.getSlotNumber().equalsIgnoreCase(results.getString("slot_number"))) {
+                    throw new SQLException("The Personnel reservation status or assigned slot changed.");
+                }
+            }
+        }
+    }
+
+    private void ensureNoActivePersonnelReservation(Connection connection, String requesterId,
+                                                    String exceptReservationId) throws SQLException {
+        String sql = "SELECT reservation_id FROM reservations WHERE requester_id = ? "
+                + "AND requester_role = 'SCHOOL_PERSONNEL' "
+                + "AND reservation_status IN ('PENDING', 'APPROVED', 'ARRIVED') "
+                + "AND (reservation_status = 'ARRIVED' OR end_at IS NULL "
+                + "OR end_at > CURRENT_TIMESTAMP(6))"
+                + (exceptReservationId == null ? "" : " AND reservation_id <> ?")
+                + " LIMIT 1 FOR UPDATE";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, requesterId);
+            if (exceptReservationId != null) statement.setString(2, exceptReservationId);
+            try (ResultSet results = statement.executeQuery()) {
+                if (results.next()) {
+                    throw new SQLException("School Personnel can hold only one active reservation at a time.");
+                }
+            }
+        }
+    }
+
+    private void ensureNoPersonnelReservationConflict(Connection connection, Reservation reservation,
+                                                      String exceptReservationId, boolean approvedOnly)
+            throws SQLException {
+        String statuses = approvedOnly
+                ? "reservation_status IN ('APPROVED', 'ARRIVED')"
+                : "reservation_status IN ('PENDING', 'APPROVED', 'ARRIVED')";
+        String sql = "SELECT reservation_id FROM reservations WHERE requester_role = 'SCHOOL_PERSONNEL' "
+                + "AND " + statuses + " AND start_at < ? AND end_at > ? "
+                + "AND (reservation_status = 'ARRIVED' OR end_at IS NULL "
+                + "OR end_at > CURRENT_TIMESTAMP(6))"
+                + (exceptReservationId == null ? "" : " AND reservation_id <> ?")
+                + " AND (requester_id = ? OR slot_number = ?) LIMIT 1 FOR UPDATE";
+        LocalDateTime start = LocalDateTime.parse(reservation.getStartDateTime(), RESERVATION_FORMAT);
+        LocalDateTime end = LocalDateTime.parse(reservation.getEndDateTime(), RESERVATION_FORMAT);
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setTimestamp(1, Timestamp.valueOf(end));
+            statement.setTimestamp(2, Timestamp.valueOf(start));
+            int parameter = 3;
+            if (exceptReservationId != null) statement.setString(parameter++, exceptReservationId);
+            statement.setString(parameter++, reservation.getRequesterId());
+            statement.setString(parameter, reservation.getSlotNumber());
+            try (ResultSet results = statement.executeQuery()) {
+                if (results.next()) throw new SQLException("A conflicting Personnel reservation already exists.");
+            }
+        }
+    }
+
     public void createPersonnelAccount(String userId, String username, String passwordHash,
                                        String fullName, String personnelNumber, String department)
             throws SQLException {
@@ -950,7 +1167,7 @@ public final class AccountRepository {
             case "No-Show" -> "NO_SHOW";
             case "Completed" -> "COMPLETED";
             case "Cancelled" -> "CANCELLED";
-            default -> throw new SQLException("Unsupported Visitor reservation status.");
+            default -> throw new SQLException("Unsupported reservation status.");
         };
     }
 
