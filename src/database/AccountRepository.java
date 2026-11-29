@@ -1290,6 +1290,151 @@ public final class AccountRepository {
         });
     }
 
+    public void createParkingSlot(ParkingSlot slot, String administratorId) throws SQLException {
+        validateParkingSlot(slot);
+        inTransaction(connection -> {
+            lockApprovedParkingAdministrator(connection, administratorId);
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "INSERT INTO parking_slots (slot_number, slot_type, zone_type, is_active) "
+                            + "VALUES (?, ?, ?, TRUE)")) {
+                statement.setString(1, slot.getSlotNumber());
+                statement.setString(2, slot.getSlotType());
+                statement.setString(3, slot.getZoneType());
+                statement.executeUpdate();
+            }
+        });
+    }
+
+    public void updateParkingSlot(String slotNumber, String slotType, String zoneType,
+                                  String administratorId) throws SQLException {
+        validateParkingSlot(new ParkingSlot(slotNumber, slotType, zoneType, true));
+        inTransaction(connection -> {
+            lockApprovedParkingAdministrator(connection, administratorId);
+            lockParkingSlotForManagement(connection, slotNumber);
+            ensureParkingSlotCanBeChanged(connection, slotNumber);
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "UPDATE parking_slots SET slot_type = ?, zone_type = ? WHERE slot_number = ?")) {
+                statement.setString(1, slotType);
+                statement.setString(2, zoneType);
+                statement.setString(3, slotNumber);
+                if (statement.executeUpdate() != 1) {
+                    throw new SlotManagementException("Slot not found.");
+                }
+            }
+        });
+    }
+
+    public void deleteParkingSlot(String slotNumber, String administratorId) throws SQLException {
+        if (slotNumber == null || slotNumber.isBlank()) {
+            throw new SlotManagementException("Slot number cannot be empty.");
+        }
+        inTransaction(connection -> {
+            lockApprovedParkingAdministrator(connection, administratorId);
+            lockParkingSlotForManagement(connection, slotNumber);
+            ensureParkingSlotCanBeChanged(connection, slotNumber);
+            if (hasSlotReferences(connection, "reservations", slotNumber)) {
+                throw new SlotManagementException(
+                        "This slot has reservation history and cannot be deleted.");
+            }
+            if (hasSlotReferences(connection, "parking_records", slotNumber)) {
+                throw new SlotManagementException(
+                        "This slot has parking records and cannot be deleted.");
+            }
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "DELETE FROM parking_slots WHERE slot_number = ?")) {
+                statement.setString(1, slotNumber);
+                if (statement.executeUpdate() != 1) {
+                    throw new SlotManagementException("Slot not found.");
+                }
+            }
+        });
+    }
+
+    private void validateParkingSlot(ParkingSlot slot) throws SlotManagementException {
+        if (slot == null || slot.getSlotNumber() == null || slot.getSlotNumber().isBlank()
+                || slot.getSlotNumber().length() > 16) {
+            throw new SlotManagementException("Slot number is invalid.");
+        }
+        if (slot.getSlotType() == null || slot.getSlotType().isBlank()
+                || slot.getSlotType().length() > 50) {
+            throw new SlotManagementException("Slot type must contain 1 to 50 characters.");
+        }
+        if (!"Student".equals(slot.getZoneType())
+                && !"School Personnel".equals(slot.getZoneType())
+                && !"Visitor".equals(slot.getZoneType())) {
+            throw new SlotManagementException("Choose Student, School Personnel, or Visitor for the zone.");
+        }
+    }
+
+    private void lockParkingSlotForManagement(Connection connection, String slotNumber) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT is_active FROM parking_slots WHERE slot_number = ? FOR UPDATE")) {
+            statement.setString(1, slotNumber);
+            try (ResultSet results = statement.executeQuery()) {
+                if (!results.next()) throw new SlotManagementException("Slot not found.");
+                if (!results.getBoolean("is_active")) {
+                    throw new SlotManagementException("Inactive slots cannot be edited or deleted.");
+                }
+            }
+        }
+    }
+
+    private void ensureParkingSlotCanBeChanged(Connection connection, String slotNumber) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT record_id FROM parking_records WHERE slot_number = ? AND exit_time IS NULL "
+                        + "LIMIT 1 FOR UPDATE")) {
+            statement.setString(1, slotNumber);
+            try (ResultSet results = statement.executeQuery()) {
+                if (results.next()) {
+                    throw new SlotManagementException(
+                            "This slot is occupied, assigned, or involved in an active reservation.");
+                }
+            }
+        }
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT reservation_id FROM reservations WHERE slot_number = ? "
+                        + "AND reservation_status IN ('PENDING', 'APPROVED', 'ARRIVED') "
+                        + "AND (reservation_status = 'ARRIVED' OR end_at IS NULL "
+                        + "OR end_at > CURRENT_TIMESTAMP(6)) LIMIT 1 FOR UPDATE")) {
+            statement.setString(1, slotNumber);
+            try (ResultSet results = statement.executeQuery()) {
+                if (results.next()) {
+                    throw new SlotManagementException(
+                            "This slot is occupied, assigned, or involved in an active reservation.");
+                }
+            }
+        }
+    }
+
+    private boolean hasSlotReferences(Connection connection, String table, String slotNumber)
+            throws SQLException {
+        if (!"reservations".equals(table) && !"parking_records".equals(table)) {
+            throw new IllegalArgumentException("Unsupported parking slot reference table.");
+        }
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT 1 FROM " + table + " WHERE slot_number = ? LIMIT 1 FOR UPDATE")) {
+            statement.setString(1, slotNumber);
+            try (ResultSet results = statement.executeQuery()) {
+                return results.next();
+            }
+        }
+    }
+
+    private void lockApprovedParkingAdministrator(Connection connection, String administratorId)
+            throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT user_id FROM user_accounts WHERE user_id = ? "
+                        + "AND user_role = 'PARKING_ADMINISTRATOR' "
+                        + "AND registration_status = 'APPROVED' FOR UPDATE")) {
+            statement.setString(1, administratorId);
+            try (ResultSet results = statement.executeQuery()) {
+                if (!results.next()) {
+                    throw new SlotManagementException("An approved Parking Administrator is required.");
+                }
+            }
+        }
+    }
+
     public void createParkingRecord(ParkingRecord record) throws SQLException {
         inTransaction(connection -> {
             lockActiveParkingSlot(connection, record.getSlotNumber());
@@ -2114,6 +2259,14 @@ public final class AccountRepository {
     @FunctionalInterface
     private interface SqlWork {
         void run(Connection connection) throws SQLException;
+    }
+
+    public static final class SlotManagementException extends SQLException {
+        private static final long serialVersionUID = 1L;
+
+        private SlotManagementException(String message) {
+            super(message);
+        }
     }
 
     public static final class AccountRecord {

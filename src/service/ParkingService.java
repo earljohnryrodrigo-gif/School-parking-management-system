@@ -559,18 +559,6 @@ public class ParkingService {
         return isBlank(username) ? null : accounts.get(username.trim().toLowerCase(Locale.ROOT));
     }
 
-    private UserAccount findAccountById(String userId) {
-        if (isBlank(userId)) return null;
-        for (UserAccount account : accounts.values()) if (account.getUserId().equals(userId)) return account;
-        return null;
-    }
-
-    private VehicleApplication findInitialAccountApplication(String accountId) {
-        for (VehicleApplication application : vehicleApplications)
-            if (application.getOwnerId().equals(accountId) && isInitialRegistration(application)) return application;
-        return null;
-    }
-
     private boolean isInitialRegistration(VehicleApplication application) {
         return "STUDENT_INITIAL_REGISTRATION".equals(application.getApplicationType())
                 || "PERSONNEL_INITIAL_REGISTRATION".equals(application.getApplicationType());
@@ -1991,10 +1979,22 @@ public class ParkingService {
         String normalizedSlotNumber = slotNumber.trim().toUpperCase(Locale.ROOT);
         String namingError = slotNameValidationError(normalizedSlotNumber, normalizedZone);
         if (namingError != null) return namingError;
+        String normalizedSlotType = slotType.trim();
+        if (normalizedSlotType.length() > 50) return "Slot type cannot exceed 50 characters.";
         if (findStoredSlot(normalizedSlotNumber) != null) {
             return "Slot " + normalizedSlotNumber + " already exists.";
         }
-        slots.add(new ParkingSlot(normalizedSlotNumber, slotType.trim(), normalizedZone, true));
+        ParkingSlot slot = new ParkingSlot(normalizedSlotNumber, normalizedSlotType, normalizedZone, true);
+        try {
+            accountRepository.createParkingSlot(slot, currentUser.getUserId());
+        } catch (AccountRepository.SlotManagementException ex) {
+            return ex.getMessage();
+        } catch (java.sql.SQLException ex) {
+            DatabaseException databaseError = new DatabaseException("Unable to add the parking slot.", ex);
+            if (databaseError.isDuplicateKey()) return "Slot " + normalizedSlotNumber + " already exists.";
+            throw databaseError;
+        }
+        slots.add(slot);
         return "OK";
     }
 
@@ -2004,13 +2004,23 @@ public class ParkingService {
         if (slot == null) return "Slot not found.";
         if (isSlotProtected(slot)) return "This slot is occupied, assigned, or involved in an active reservation and cannot be edited.";
         if (isBlank(slotType)) return "Slot type cannot be empty.";
+        String normalizedSlotType = slotType.trim();
+        if (normalizedSlotType.length() > 50) return "Slot type cannot exceed 50 characters.";
         String normalizedZone = normalizeZoneType(zoneType);
         if (normalizedZone == null) return "Choose Student, School Personnel, or Visitor for the zone.";
         if (!normalizedZone.equalsIgnoreCase(slot.getZoneType())
                 && slotNameValidationError(slot.getSlotNumber(), normalizedZone) != null) {
             return "Changing the zone would make the existing slot name inconsistent. Existing slots are not renamed automatically; add a correctly named slot for the new zone.";
         }
-        slot.setSlotType(slotType.trim());
+        try {
+            accountRepository.updateParkingSlot(slot.getSlotNumber(), normalizedSlotType,
+                    normalizedZone, currentUser.getUserId());
+        } catch (AccountRepository.SlotManagementException ex) {
+            return ex.getMessage();
+        } catch (java.sql.SQLException ex) {
+            throw new DatabaseException("Unable to update the parking slot.", ex);
+        }
+        slot.setSlotType(normalizedSlotType);
         slot.setZoneType(normalizedZone);
         return "OK";
     }
@@ -2020,6 +2030,13 @@ public class ParkingService {
         ParkingSlot slot = findStoredSlot(slotNumber);
         if (slot == null) return "Slot not found.";
         if (isSlotProtected(slot)) return "This slot is occupied, assigned, or involved in an active reservation and cannot be deleted.";
+        try {
+            accountRepository.deleteParkingSlot(slot.getSlotNumber(), currentUser.getUserId());
+        } catch (AccountRepository.SlotManagementException ex) {
+            return ex.getMessage();
+        } catch (java.sql.SQLException ex) {
+            throw new DatabaseException("Unable to delete the parking slot.", ex);
+        }
         slots.remove(slot);
         return "OK";
     }
@@ -2260,6 +2277,7 @@ public class ParkingService {
             case "DUPLICATE_PLATE" -> "That plate number is already registered.";
             case "FEE_CHANGED" -> "The fee changed because the vehicle status was updated. Refresh and try again.";
             case "REMINDER_ALREADY_SENT" -> "A reminder was already sent today.";
+            // cspell:ignore REMINDABLE
             case "VEHICLE_NOT_REMINDABLE" -> "Only an approved, unexpired vehicle within seven days of expiration can receive a reminder.";
             case "VEHICLE_HAS_HISTORY" -> "This vehicle has application or parking history and cannot be physically deleted.";
             case "VEHICLE_NOT_EDITABLE" -> "Pending, rejected, or expired vehicle details must be handled through registration or renewal.";

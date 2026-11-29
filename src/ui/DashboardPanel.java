@@ -1236,15 +1236,19 @@ public class DashboardPanel extends JPanel {
 
         int choice = JOptionPane.showConfirmDialog(this, form, "Add Parking Slot", JOptionPane.OK_CANCEL_OPTION);
         if (choice == JOptionPane.OK_OPTION) {
-            String result = service.addSlot(
-                    numField.getText(),
-                    (String) typeBox.getSelectedItem(),
-                    (String) zoneBox.getSelectedItem()
-            );
-            if ("OK".equals(result)) {
-                refreshAll();
-            } else {
-                JOptionPane.showMessageDialog(this, result, "Error", JOptionPane.WARNING_MESSAGE);
+            try {
+                String result = service.addSlot(
+                        numField.getText(),
+                        (String) typeBox.getSelectedItem(),
+                        (String) zoneBox.getSelectedItem()
+                );
+                if ("OK".equals(result)) {
+                    refreshAll();
+                } else {
+                    JOptionPane.showMessageDialog(this, result, "Error", JOptionPane.WARNING_MESSAGE);
+                }
+            } catch (DatabaseException ex) {
+                showDatabaseError(ex);
             }
         }
     }
@@ -1260,17 +1264,25 @@ public class DashboardPanel extends JPanel {
         form.add(new JLabel("Slot type:")); form.add(typeField);
         form.add(new JLabel("Zone:")); form.add(zoneBox);
         if (JOptionPane.showConfirmDialog(this, form, "Edit " + selected.getSlotNumber(), JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return;
-        String result = service.updateSlot(slotNumber, typeField.getText(), (String) zoneBox.getSelectedItem());
-        if ("OK".equals(result)) refreshAll(); else JOptionPane.showMessageDialog(this, result, "Update Failed", JOptionPane.WARNING_MESSAGE);
+        try {
+            String result = service.updateSlot(slotNumber, typeField.getText(), (String) zoneBox.getSelectedItem());
+            if ("OK".equals(result)) refreshAll(); else JOptionPane.showMessageDialog(this, result, "Update Failed", JOptionPane.WARNING_MESSAGE);
+        } catch (DatabaseException ex) {
+            showDatabaseError(ex);
+        }
     }
 
     private void handleDeleteSlot() {
         String slotNumber = slotInput.getText().trim();
         if (slotNumber.isEmpty()) { JOptionPane.showMessageDialog(this, "Select a slot row first."); return; }
         if (JOptionPane.showConfirmDialog(this, "Delete slot " + slotNumber + "?", "Confirm Delete", JOptionPane.YES_NO_OPTION) != JOptionPane.YES_OPTION) return;
-        String result = service.deleteSlot(slotNumber);
-        if ("OK".equals(result)) { slotInput.setText(""); refreshAll(); }
-        else JOptionPane.showMessageDialog(this, result, "Delete Failed", JOptionPane.WARNING_MESSAGE);
+        try {
+            String result = service.deleteSlot(slotNumber);
+            if ("OK".equals(result)) { slotInput.setText(""); refreshAll(); }
+            else JOptionPane.showMessageDialog(this, result, "Delete Failed", JOptionPane.WARNING_MESSAGE);
+        } catch (DatabaseException ex) {
+            showDatabaseError(ex);
+        }
     }
 
     public void refreshAll() {
