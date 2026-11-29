@@ -6,6 +6,7 @@ import model.ParkingSlot;
 import model.UserType;
 import model.Vehicle;
 import model.VehicleApplication;
+import model.VehicleReminder;
 
 import java.sql.Connection;
 import java.sql.Date;
@@ -544,6 +545,623 @@ public final class AccountRepository {
         return findApplications(applicationSelect() + " ORDER BY va.submitted_at", null);
     }
 
+    public String createVehicleRegistration(String vehicleId, String applicationId, String ownerId,
+                                            boolean resubmission,
+                                            String category, String applicantName,
+                                            String identificationNumber, String programOrDepartment,
+                                            String vehicleType, String plateNumber, int expectedFee)
+            throws SQLException {
+        String[] result = {"OK"};
+        try {
+            inTransaction(connection -> {
+                if (!lockApprovedVehicleOwner(connection, ownerId)) {
+                    result[0] = "ACCOUNT_UNAVAILABLE";
+                    return;
+                }
+
+                String existingStatus = null;
+                int fee;
+                if (!resubmission) {
+                    fee = countOwnerVehicles(connection, ownerId) == 0 ? 0 : 1500;
+                } else {
+                    try (PreparedStatement vehicle = connection.prepareStatement(
+                            "SELECT registration_status FROM vehicles WHERE vehicle_id = ? AND owner_id = ? FOR UPDATE")) {
+                        vehicle.setString(1, vehicleId);
+                        vehicle.setString(2, ownerId);
+                        try (ResultSet rows = vehicle.executeQuery()) {
+                            if (!rows.next()) {
+                                result[0] = "VEHICLE_NOT_FOUND";
+                                return;
+                            }
+                            existingStatus = rows.getString("registration_status");
+                        }
+                    }
+                    if (!"REJECTED".equalsIgnoreCase(existingStatus)) {
+                        result[0] = "VEHICLE_NOT_REJECTED";
+                        return;
+                    }
+                    if (hasPendingApplication(connection, vehicleId)) {
+                        result[0] = "APPLICATION_PENDING";
+                        return;
+                    }
+                    fee = countOwnerVehicles(connection, ownerId) == 0 ? 0 : 1500;
+                    try (PreparedStatement previous = connection.prepareStatement(
+                            "SELECT application_type, fee_amount FROM vehicle_applications "
+                                    + "WHERE vehicle_id = ? ORDER BY submitted_at DESC, application_id DESC "
+                                    + "LIMIT 1 FOR UPDATE")) {
+                        previous.setString(1, vehicleId);
+                        try (ResultSet rows = previous.executeQuery()) {
+                            if (rows.next() && "REGISTRATION".equals(rows.getString("application_type"))) {
+                                fee = rows.getBigDecimal("fee_amount").intValue();
+                            }
+                        }
+                    }
+                }
+                if (expectedFee != fee) {
+                    result[0] = "FEE_CHANGED";
+                    return;
+                }
+                if (plateNumberExistsForOtherVehicle(connection, plateNumber, vehicleId)) {
+                    result[0] = "DUPLICATE_PLATE";
+                    return;
+                }
+
+                if (!resubmission) {
+                    try (PreparedStatement vehicle = connection.prepareStatement(
+                            "INSERT INTO vehicles (vehicle_id, owner_id, plate_number, vehicle_type, "
+                                    + "sticker_category, registration_status, payment_status) "
+                                    + "VALUES (?, ?, ?, ?, ?, 'PENDING', ?)")) {
+                        vehicle.setString(1, vehicleId);
+                        vehicle.setString(2, ownerId);
+                        vehicle.setString(3, plateNumber);
+                        vehicle.setString(4, vehicleType);
+                        vehicle.setString(5, category);
+                        vehicle.setString(6, fee == 0 ? "NOT_REQUIRED" : "NOT_SUBMITTED");
+                        vehicle.executeUpdate();
+                    }
+                } else {
+                    try (PreparedStatement vehicle = connection.prepareStatement(
+                            "UPDATE vehicles SET plate_number = ?, vehicle_type = ?, registration_status = 'PENDING', "
+                                    + "approval_date = NULL, expiration_date = NULL, rejection_reason = '', "
+                                    + "payment_status = ? WHERE vehicle_id = ? AND owner_id = ? "
+                                    + "AND registration_status = 'REJECTED'")) {
+                        vehicle.setString(1, plateNumber);
+                        vehicle.setString(2, vehicleType);
+                        vehicle.setString(3, fee == 0 ? "NOT_REQUIRED" : "NOT_SUBMITTED");
+                        vehicle.setString(4, vehicleId);
+                        vehicle.setString(5, ownerId);
+                        if (vehicle.executeUpdate() != 1) {
+                            result[0] = "VEHICLE_NOT_REJECTED";
+                            return;
+                        }
+                    }
+                }
+                insertVehicleApplication(connection, applicationId, vehicleId, ownerId, "REGISTRATION",
+                        fee, applicantName, identificationNumber, programOrDepartment, vehicleType, plateNumber);
+            });
+        } catch (SQLException ex) {
+            if (ex.getErrorCode() == 1062) return "DUPLICATE_PLATE";
+            throw ex;
+        }
+        return result[0];
+    }
+
+    public String createVehicleRenewal(String applicationId, String vehicleId, String ownerId,
+                                       String applicantName, String identificationNumber,
+                                       String programOrDepartment, String vehicleType,
+                                       String plateNumber, int expectedFee) throws SQLException {
+        String[] result = {"OK"};
+        try {
+            inTransaction(connection -> {
+                if (!lockApprovedVehicleOwner(connection, ownerId)) {
+                    result[0] = "ACCOUNT_UNAVAILABLE";
+                    return;
+                }
+                String status;
+                Date expirationDate;
+                try (PreparedStatement vehicle = connection.prepareStatement(
+                        "SELECT registration_status, expiration_date FROM vehicles "
+                                + "WHERE vehicle_id = ? AND owner_id = ? FOR UPDATE")) {
+                    vehicle.setString(1, vehicleId);
+                    vehicle.setString(2, ownerId);
+                    try (ResultSet rows = vehicle.executeQuery()) {
+                        if (!rows.next()) {
+                            result[0] = "VEHICLE_NOT_FOUND";
+                            return;
+                        }
+                        status = rows.getString("registration_status");
+                        expirationDate = rows.getDate("expiration_date");
+                    }
+                }
+                if (!"APPROVED".equalsIgnoreCase(status) || expirationDate == null) {
+                    result[0] = "VEHICLE_NOT_RENEWABLE";
+                    return;
+                }
+                if (hasPendingRenewal(connection, vehicleId)) {
+                    result[0] = "APPLICATION_PENDING";
+                    return;
+                }
+                if (plateNumberExistsForOtherVehicle(connection, plateNumber, vehicleId)) {
+                    result[0] = "DUPLICATE_PLATE";
+                    return;
+                }
+                int fee = expirationDate.toLocalDate().isBefore(LocalDate.now()) ? 1000 : 0;
+                if (expectedFee != fee) {
+                    result[0] = "FEE_CHANGED";
+                    return;
+                }
+                insertVehicleApplication(connection, applicationId, vehicleId, ownerId, "RENEWAL",
+                        fee, applicantName, identificationNumber, programOrDepartment, vehicleType, plateNumber);
+            });
+        } catch (SQLException ex) {
+            if (ex.getErrorCode() == 1062) return "DUPLICATE_PLATE";
+            throw ex;
+        }
+        return result[0];
+    }
+
+    public String submitVehiclePayment(String applicationId, String ownerId, String paymentMethod,
+                                       String referenceNumber, byte[] receiptImage) throws SQLException {
+        String[] result = {"OK"};
+        inTransaction(connection -> {
+            String vehicleId;
+            String applicationStatus;
+            int fee;
+            try (PreparedStatement application = connection.prepareStatement(
+                    "SELECT vehicle_id FROM vehicle_applications WHERE application_id = ? AND owner_id = ?")) {
+                application.setString(1, applicationId);
+                application.setString(2, ownerId);
+                try (ResultSet rows = application.executeQuery()) {
+                    if (!rows.next()) {
+                        result[0] = "APPLICATION_NOT_FOUND";
+                        return;
+                    }
+                    vehicleId = rows.getString("vehicle_id");
+                }
+            }
+            try (PreparedStatement vehicle = connection.prepareStatement(
+                    "SELECT vehicle_id FROM vehicles WHERE vehicle_id = ? AND owner_id = ? FOR UPDATE")) {
+                vehicle.setString(1, vehicleId);
+                vehicle.setString(2, ownerId);
+                try (ResultSet rows = vehicle.executeQuery()) {
+                    if (!rows.next()) {
+                        result[0] = "VEHICLE_NOT_FOUND";
+                        return;
+                    }
+                }
+            }
+            try (PreparedStatement application = connection.prepareStatement(
+                    "SELECT application_status, fee_amount FROM vehicle_applications "
+                            + "WHERE application_id = ? AND owner_id = ? AND vehicle_id = ? FOR UPDATE")) {
+                application.setString(1, applicationId);
+                application.setString(2, ownerId);
+                application.setString(3, vehicleId);
+                try (ResultSet rows = application.executeQuery()) {
+                    if (!rows.next()) {
+                        result[0] = "APPLICATION_NOT_FOUND";
+                        return;
+                    }
+                    applicationStatus = rows.getString("application_status");
+                    fee = rows.getBigDecimal("fee_amount").intValue();
+                }
+            }
+            if (!"PENDING".equalsIgnoreCase(applicationStatus)) {
+                result[0] = "APPLICATION_NOT_PENDING";
+                return;
+            }
+            if (fee <= 0) {
+                result[0] = "PAYMENT_NOT_REQUIRED";
+                return;
+            }
+            String latestPaymentStatus = null;
+            try (PreparedStatement payment = connection.prepareStatement(
+                    "SELECT payment_status FROM vehicle_application_payments "
+                            + "WHERE application_id = ? ORDER BY payment_id DESC LIMIT 1 FOR UPDATE")) {
+                payment.setString(1, applicationId);
+                try (ResultSet rows = payment.executeQuery()) {
+                    if (rows.next()) latestPaymentStatus = rows.getString("payment_status");
+                }
+            }
+            if (latestPaymentStatus != null && !"REJECTED".equalsIgnoreCase(latestPaymentStatus)) {
+                result[0] = "PAYMENT_ALREADY_SUBMITTED";
+                return;
+            }
+            try (PreparedStatement payment = connection.prepareStatement(
+                    "INSERT INTO vehicle_application_payments (application_id, payment_method, reference_number, "
+                            + "receipt_image, payment_status, payment_rejection_reason) "
+                            + "VALUES (?, ?, ?, ?, 'PENDING_VERIFICATION', '')")) {
+                payment.setString(1, applicationId);
+                payment.setString(2, paymentMethod);
+                payment.setString(3, referenceNumber);
+                payment.setBytes(4, receiptImage);
+                payment.executeUpdate();
+            }
+            try (PreparedStatement vehicle = connection.prepareStatement(
+                    "UPDATE vehicles SET payment_status = 'PENDING_VERIFICATION' WHERE vehicle_id = ?")) {
+                vehicle.setString(1, vehicleId);
+                vehicle.executeUpdate();
+            }
+        });
+        return result[0];
+    }
+
+    public String reviewVehiclePayment(String applicationId, String administratorId,
+                                       boolean approve, String reason) throws SQLException {
+        String[] result = {"OK"};
+        inTransaction(connection -> {
+            String vehicleId;
+            String applicationStatus;
+            try (PreparedStatement application = connection.prepareStatement(
+                    "SELECT vehicle_id FROM vehicle_applications WHERE application_id = ?")) {
+                application.setString(1, applicationId);
+                try (ResultSet rows = application.executeQuery()) {
+                    if (!rows.next()) {
+                        result[0] = "APPLICATION_NOT_FOUND";
+                        return;
+                    }
+                    vehicleId = rows.getString("vehicle_id");
+                }
+            }
+            try (PreparedStatement vehicle = connection.prepareStatement(
+                    "SELECT vehicle_id FROM vehicles WHERE vehicle_id = ? FOR UPDATE")) {
+                vehicle.setString(1, vehicleId);
+                try (ResultSet rows = vehicle.executeQuery()) {
+                    if (!rows.next()) {
+                        result[0] = "VEHICLE_NOT_FOUND";
+                        return;
+                    }
+                }
+            }
+            try (PreparedStatement application = connection.prepareStatement(
+                    "SELECT application_status FROM vehicle_applications "
+                            + "WHERE application_id = ? AND vehicle_id = ? FOR UPDATE")) {
+                application.setString(1, applicationId);
+                application.setString(2, vehicleId);
+                try (ResultSet rows = application.executeQuery()) {
+                    if (!rows.next()) {
+                        result[0] = "APPLICATION_NOT_FOUND";
+                        return;
+                    }
+                    applicationStatus = rows.getString("application_status");
+                }
+            }
+            if (!"PENDING".equalsIgnoreCase(applicationStatus)) {
+                result[0] = "APPLICATION_NOT_PENDING";
+                return;
+            }
+            long paymentId;
+            try (PreparedStatement payment = connection.prepareStatement(
+                    "SELECT payment_id, payment_status FROM vehicle_application_payments "
+                            + "WHERE application_id = ? ORDER BY payment_id DESC LIMIT 1 FOR UPDATE")) {
+                payment.setString(1, applicationId);
+                try (ResultSet rows = payment.executeQuery()) {
+                    if (!rows.next() || !"PENDING_VERIFICATION".equalsIgnoreCase(rows.getString("payment_status"))) {
+                        result[0] = "PAYMENT_NOT_PENDING";
+                        return;
+                    }
+                    paymentId = rows.getLong("payment_id");
+                }
+            }
+            try (PreparedStatement payment = connection.prepareStatement(
+                    "UPDATE vehicle_application_payments SET payment_status = ?, payment_rejection_reason = ?, "
+                            + "reviewed_at = CURRENT_TIMESTAMP(6), reviewed_by = ? "
+                            + "WHERE payment_id = ? AND payment_status = 'PENDING_VERIFICATION'")) {
+                payment.setString(1, approve ? "VERIFIED" : "REJECTED");
+                payment.setString(2, approve ? "" : reason);
+                payment.setString(3, administratorId);
+                payment.setLong(4, paymentId);
+                if (payment.executeUpdate() != 1) {
+                    result[0] = "PAYMENT_NOT_PENDING";
+                    return;
+                }
+            }
+            try (PreparedStatement vehicle = connection.prepareStatement(
+                    "UPDATE vehicles SET payment_status = ? WHERE vehicle_id = ?")) {
+                vehicle.setString(1, approve ? "VERIFIED" : "REJECTED");
+                vehicle.setString(2, vehicleId);
+                vehicle.executeUpdate();
+            }
+        });
+        return result[0];
+    }
+
+    public String reviewVehicleApplication(String applicationId, String administratorId,
+                                           boolean approve, String reason, LocalDate reviewDate)
+            throws SQLException {
+        String[] result = {"OK"};
+        try {
+            inTransaction(connection -> {
+                String vehicleId;
+                String applicationType;
+                String status;
+                int fee;
+                try (PreparedStatement application = connection.prepareStatement(
+                        "SELECT vehicle_id FROM vehicle_applications WHERE application_id = ?")) {
+                    application.setString(1, applicationId);
+                    try (ResultSet rows = application.executeQuery()) {
+                        if (!rows.next()) {
+                            result[0] = "APPLICATION_NOT_FOUND";
+                            return;
+                        }
+                        vehicleId = rows.getString("vehicle_id");
+                    }
+                }
+                String vehicleStatus;
+                try (PreparedStatement vehicle = connection.prepareStatement(
+                        "SELECT registration_status FROM vehicles WHERE vehicle_id = ? FOR UPDATE")) {
+                    vehicle.setString(1, vehicleId);
+                    try (ResultSet rows = vehicle.executeQuery()) {
+                        if (!rows.next()) {
+                            result[0] = "VEHICLE_NOT_FOUND";
+                            return;
+                        }
+                        vehicleStatus = rows.getString("registration_status");
+                    }
+                }
+                try (PreparedStatement application = connection.prepareStatement(
+                        "SELECT application_type, application_status, fee_amount FROM vehicle_applications "
+                                + "WHERE application_id = ? AND vehicle_id = ? FOR UPDATE")) {
+                    application.setString(1, applicationId);
+                    application.setString(2, vehicleId);
+                    try (ResultSet rows = application.executeQuery()) {
+                        if (!rows.next()) {
+                            result[0] = "APPLICATION_NOT_FOUND";
+                            return;
+                        }
+                        applicationType = rows.getString("application_type");
+                        status = rows.getString("application_status");
+                        fee = rows.getBigDecimal("fee_amount").intValue();
+                    }
+                }
+                if (!"PENDING".equalsIgnoreCase(status)) {
+                    result[0] = "APPLICATION_NOT_PENDING";
+                    return;
+                }
+                if (approve && fee > 0) {
+                    try (PreparedStatement payment = connection.prepareStatement(
+                            "SELECT payment_status FROM vehicle_application_payments "
+                                    + "WHERE application_id = ? ORDER BY payment_id DESC LIMIT 1 FOR UPDATE")) {
+                        payment.setString(1, applicationId);
+                        try (ResultSet rows = payment.executeQuery()) {
+                            if (!rows.next() || !"VERIFIED".equalsIgnoreCase(rows.getString("payment_status"))) {
+                                result[0] = "PAYMENT_NOT_VERIFIED";
+                                return;
+                            }
+                        }
+                    }
+                }
+                if (approve && "REGISTRATION".equals(applicationType)
+                        && !"PENDING".equalsIgnoreCase(vehicleStatus)) {
+                    result[0] = "VEHICLE_NOT_PENDING";
+                    return;
+                }
+                if (approve && "RENEWAL".equals(applicationType)
+                        && !"APPROVED".equalsIgnoreCase(vehicleStatus)) {
+                    result[0] = "VEHICLE_NOT_RENEWABLE";
+                    return;
+                }
+                if (!"REGISTRATION".equals(applicationType) && !"RENEWAL".equals(applicationType)) {
+                    result[0] = "APPLICATION_NOT_SUPPORTED";
+                    return;
+                }
+                if (approve) {
+                    try (PreparedStatement application = connection.prepareStatement(
+                            "UPDATE vehicle_applications SET application_status = 'APPROVED', "
+                                    + "rejection_reason = '', reviewed_at = CURRENT_TIMESTAMP(6), reviewed_by = ? "
+                                    + "WHERE application_id = ? AND application_status = 'PENDING'")) {
+                        application.setString(1, administratorId);
+                        application.setString(2, applicationId);
+                        if (application.executeUpdate() != 1) {
+                            result[0] = "APPLICATION_NOT_PENDING";
+                            return;
+                        }
+                    }
+                    try (PreparedStatement application = connection.prepareStatement(
+                            "SELECT plate_number, vehicle_type FROM vehicle_applications WHERE application_id = ?")) {
+                        application.setString(1, applicationId);
+                        try (ResultSet rows = application.executeQuery()) {
+                            if (!rows.next()) throw new SQLException("Reviewed vehicle application disappeared.");
+                            try (PreparedStatement vehicle = connection.prepareStatement(
+                                    "UPDATE vehicles SET plate_number = ?, vehicle_type = ?, "
+                                            + "registration_status = 'APPROVED', approval_date = ?, expiration_date = ?, "
+                                            + "rejection_reason = '', payment_status = ? WHERE vehicle_id = ?")) {
+                                vehicle.setString(1, rows.getString("plate_number"));
+                                vehicle.setString(2, rows.getString("vehicle_type"));
+                                vehicle.setDate(3, Date.valueOf(reviewDate));
+                                vehicle.setDate(4, Date.valueOf(reviewDate.plusMonths(5)));
+                                vehicle.setString(5, fee == 0 ? "NOT_REQUIRED" : "VERIFIED");
+                                vehicle.setString(6, vehicleId);
+                                vehicle.executeUpdate();
+                            }
+                        }
+                    }
+                } else {
+                    try (PreparedStatement application = connection.prepareStatement(
+                            "UPDATE vehicle_applications SET application_status = 'REJECTED', "
+                                    + "rejection_reason = ?, reviewed_at = CURRENT_TIMESTAMP(6), reviewed_by = ? "
+                                    + "WHERE application_id = ? AND application_status = 'PENDING'")) {
+                        application.setString(1, reason);
+                        application.setString(2, administratorId);
+                        application.setString(3, applicationId);
+                        if (application.executeUpdate() != 1) {
+                            result[0] = "APPLICATION_NOT_PENDING";
+                            return;
+                        }
+                    }
+                    if ("REGISTRATION".equals(applicationType)) {
+                        try (PreparedStatement vehicle = connection.prepareStatement(
+                                "UPDATE vehicles SET registration_status = 'REJECTED', rejection_reason = ? "
+                                        + "WHERE vehicle_id = ?")) {
+                            vehicle.setString(1, reason);
+                            vehicle.setString(2, vehicleId);
+                            vehicle.executeUpdate();
+                        }
+                    }
+                }
+            });
+        } catch (SQLException ex) {
+            if (ex.getErrorCode() == 1062) return "DUPLICATE_PLATE";
+            throw ex;
+        }
+        return result[0];
+    }
+
+    public String updateVehicle(String vehicleId, String plateNumber, String vehicleType,
+                                LocalDate expirationDate) throws SQLException {
+        String[] result = {"OK"};
+        try {
+            inTransaction(connection -> {
+                LocalDate storedExpiration;
+                String status;
+                try (PreparedStatement vehicle = connection.prepareStatement(
+                        "SELECT registration_status, expiration_date FROM vehicles "
+                                + "WHERE vehicle_id = ? FOR UPDATE")) {
+                    vehicle.setString(1, vehicleId);
+                    try (ResultSet rows = vehicle.executeQuery()) {
+                        if (!rows.next()) {
+                            result[0] = "VEHICLE_NOT_FOUND";
+                            return;
+                        }
+                        status = rows.getString("registration_status");
+                        Date date = rows.getDate("expiration_date");
+                        storedExpiration = date == null ? null : date.toLocalDate();
+                    }
+                }
+                if (!"APPROVED".equalsIgnoreCase(status) || storedExpiration == null
+                        || !storedExpiration.equals(expirationDate)) {
+                    result[0] = "VEHICLE_NOT_EDITABLE";
+                    return;
+                }
+                if (hasPendingApplication(connection, vehicleId)) {
+                    result[0] = "APPLICATION_PENDING";
+                    return;
+                }
+                if (plateNumberExistsForOtherVehicle(connection, plateNumber, vehicleId)) {
+                    result[0] = "DUPLICATE_PLATE";
+                    return;
+                }
+                try (PreparedStatement vehicle = connection.prepareStatement(
+                        "UPDATE vehicles SET plate_number = ?, vehicle_type = ? WHERE vehicle_id = ?")) {
+                    vehicle.setString(1, plateNumber);
+                    vehicle.setString(2, vehicleType);
+                    vehicle.setString(3, vehicleId);
+                    vehicle.executeUpdate();
+                }
+            });
+        } catch (SQLException ex) {
+            if (ex.getErrorCode() == 1062) return "DUPLICATE_PLATE";
+            throw ex;
+        }
+        return result[0];
+    }
+
+    public String deleteVehicle(String vehicleId) throws SQLException {
+        String[] result = {"OK"};
+        inTransaction(connection -> {
+            try (PreparedStatement vehicle = connection.prepareStatement(
+                    "SELECT vehicle_id FROM vehicles WHERE vehicle_id = ? FOR UPDATE")) {
+                vehicle.setString(1, vehicleId);
+                try (ResultSet rows = vehicle.executeQuery()) {
+                    if (!rows.next()) {
+                        result[0] = "VEHICLE_NOT_FOUND";
+                        return;
+                    }
+                }
+            }
+            if (hasVehicleHistory(connection, vehicleId)) {
+                result[0] = "VEHICLE_HAS_HISTORY";
+                return;
+            }
+            try (PreparedStatement vehicle = connection.prepareStatement(
+                    "DELETE FROM vehicles WHERE vehicle_id = ?")) {
+                vehicle.setString(1, vehicleId);
+                vehicle.executeUpdate();
+            }
+        });
+        return result[0];
+    }
+
+    public int countPendingVehiclePayments() throws SQLException {
+        String sql = "SELECT COUNT(*) FROM vehicle_applications va "
+                + "JOIN vehicle_application_payments pay ON pay.payment_id = ("
+                + "SELECT MAX(p2.payment_id) FROM vehicle_application_payments p2 "
+                + "WHERE p2.application_id = va.application_id) "
+                + "WHERE va.application_status = 'PENDING' AND pay.payment_status = 'PENDING_VERIFICATION'";
+        try (Connection connection = DatabaseConnection.getConnection();
+             PreparedStatement statement = connection.prepareStatement(sql);
+             ResultSet results = statement.executeQuery()) {
+            results.next();
+            return results.getInt(1);
+        }
+    }
+
+    public List<VehicleReminder> findRemindersForOwner(String ownerId) throws SQLException {
+        return findReminders(ownerId);
+    }
+
+    public List<VehicleReminder> findAllVehicleReminders() throws SQLException {
+        return findReminders(null);
+    }
+
+    public String createManualVehicleReminder(VehicleReminder reminder, String administratorId)
+            throws SQLException {
+        String[] result = {"OK"};
+        inTransaction(connection -> {
+            LocalDate expirationDate = lockReminderVehicle(connection, reminder.getVehicleId(),
+                    reminder.getOwnerId(), reminder.getPlateNumber());
+            if (expirationDate == null) {
+                result[0] = "VEHICLE_NOT_REMINDABLE";
+                return;
+            }
+            long days = java.time.temporal.ChronoUnit.DAYS.between(LocalDate.now(), expirationDate);
+            if (days < 0 || days > 7) {
+                result[0] = "VEHICLE_NOT_REMINDABLE";
+                return;
+            }
+            try (PreparedStatement existing = connection.prepareStatement(
+                    "SELECT vr.reminder_id FROM vehicle_reminders vr WHERE vr.vehicle_id = ? "
+                            + "AND vr.is_manual = TRUE AND DATE(vr.created_at) = ? "
+                            + "AND NOT EXISTS (SELECT 1 FROM vehicle_applications va "
+                            + "WHERE va.vehicle_id = vr.vehicle_id AND va.application_status = 'APPROVED' "
+                            + "AND va.reviewed_at >= vr.created_at) LIMIT 1 FOR UPDATE")) {
+                existing.setString(1, reminder.getVehicleId());
+                existing.setDate(2, Date.valueOf(LocalDate.now()));
+                try (ResultSet rows = existing.executeQuery()) {
+                    if (rows.next()) {
+                        result[0] = "REMINDER_ALREADY_SENT";
+                        return;
+                    }
+                }
+            }
+            insertVehicleReminder(connection, reminder, administratorId);
+        });
+        return result[0];
+    }
+
+    public boolean createAutomaticVehicleReminder(VehicleReminder reminder) throws SQLException {
+        boolean[] created = {false};
+        inTransaction(connection -> {
+            LocalDate expirationDate = lockReminderVehicle(connection, reminder.getVehicleId(),
+                    reminder.getOwnerId(), reminder.getPlateNumber());
+            if (expirationDate == null) return;
+            long days = java.time.temporal.ChronoUnit.DAYS.between(LocalDate.now(), expirationDate);
+            if (days < 0 || days > 7) return;
+            try (PreparedStatement existing = connection.prepareStatement(
+                    "SELECT vr.reminder_id FROM vehicle_reminders vr WHERE vr.vehicle_id = ? "
+                            + "AND NOT EXISTS (SELECT 1 FROM vehicle_applications va "
+                            + "WHERE va.vehicle_id = vr.vehicle_id AND va.application_status = 'APPROVED' "
+                            + "AND va.reviewed_at >= vr.created_at) LIMIT 1 FOR UPDATE")) {
+                existing.setString(1, reminder.getVehicleId());
+                try (ResultSet rows = existing.executeQuery()) {
+                    if (rows.next()) return;
+                }
+            }
+            insertVehicleReminder(connection, reminder, null);
+            created[0] = true;
+        });
+        return created[0];
+    }
+
     public List<Reservation> findReservationsForRequester(String requesterId) throws SQLException {
         String sql = "SELECT reservation_id, requester_id, requester_name, requester_role, slot_number, "
                 + "start_at, end_at, reservation_status, vehicle_id, plate_number, vehicle_type, "
@@ -1078,6 +1696,167 @@ public final class AccountRepository {
             }
         }
         return applications;
+    }
+
+    private List<VehicleReminder> findReminders(String ownerId) throws SQLException {
+        String sql = "SELECT vr.vehicle_id, vr.owner_id, vr.plate_number, vr.message, vr.created_at, vr.is_manual "
+                + "FROM vehicle_reminders vr WHERE NOT EXISTS ("
+                + "SELECT 1 FROM vehicle_applications va WHERE va.vehicle_id = vr.vehicle_id "
+                + "AND va.application_status = 'APPROVED' AND va.reviewed_at >= vr.created_at)";
+        if (ownerId != null) sql += " AND vr.owner_id = ?";
+        sql += " ORDER BY vr.created_at, vr.reminder_id";
+        List<VehicleReminder> reminders = new ArrayList<>();
+        try (Connection connection = DatabaseConnection.getConnection();
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            if (ownerId != null) statement.setString(1, ownerId);
+            try (ResultSet results = statement.executeQuery()) {
+                while (results.next()) {
+                    Timestamp createdAt = results.getTimestamp("created_at");
+                    reminders.add(VehicleReminder.fromDatabase(
+                            results.getString("vehicle_id"),
+                            results.getString("owner_id"),
+                            results.getString("plate_number"),
+                            results.getString("message"),
+                            createdAt == null ? LocalDateTime.now() : createdAt.toLocalDateTime(),
+                            results.getBoolean("is_manual")));
+                }
+            }
+        }
+        return reminders;
+    }
+
+    private boolean lockApprovedVehicleOwner(Connection connection, String ownerId) throws SQLException {
+        try (PreparedStatement account = connection.prepareStatement(
+                "SELECT user_id FROM user_accounts WHERE user_id = ? "
+                        + "AND user_role IN ('STUDENT', 'SCHOOL_PERSONNEL') "
+                        + "AND registration_status = 'APPROVED' FOR UPDATE")) {
+            account.setString(1, ownerId);
+            try (ResultSet rows = account.executeQuery()) {
+                return rows.next();
+            }
+        }
+    }
+
+    private int countOwnerVehicles(Connection connection, String ownerId) throws SQLException {
+        try (PreparedStatement count = connection.prepareStatement(
+                "SELECT COUNT(*) FROM vehicles WHERE owner_id = ?")) {
+            count.setString(1, ownerId);
+            try (ResultSet rows = count.executeQuery()) {
+                rows.next();
+                return rows.getInt(1);
+            }
+        }
+    }
+
+    private boolean hasPendingApplication(Connection connection, String vehicleId) throws SQLException {
+        try (PreparedStatement application = connection.prepareStatement(
+                "SELECT application_id FROM vehicle_applications "
+                        + "WHERE vehicle_id = ? AND application_status = 'PENDING' LIMIT 1 FOR UPDATE")) {
+            application.setString(1, vehicleId);
+            try (ResultSet rows = application.executeQuery()) {
+                return rows.next();
+            }
+        }
+    }
+
+    private boolean hasPendingRenewal(Connection connection, String vehicleId) throws SQLException {
+        try (PreparedStatement application = connection.prepareStatement(
+                "SELECT application_id FROM vehicle_applications WHERE vehicle_id = ? "
+                        + "AND application_type = 'RENEWAL' AND application_status = 'PENDING' "
+                        + "LIMIT 1 FOR UPDATE")) {
+            application.setString(1, vehicleId);
+            try (ResultSet rows = application.executeQuery()) {
+                return rows.next();
+            }
+        }
+    }
+
+    private boolean plateNumberExistsForOtherVehicle(Connection connection, String plateNumber,
+                                                     String vehicleId) throws SQLException {
+        String sql = vehicleId == null
+                ? "SELECT vehicle_id FROM vehicles WHERE plate_number = ? LIMIT 1 FOR UPDATE"
+                : "SELECT vehicle_id FROM vehicles WHERE plate_number = ? AND vehicle_id <> ? LIMIT 1 FOR UPDATE";
+        try (PreparedStatement vehicle = connection.prepareStatement(sql)) {
+            vehicle.setString(1, plateNumber);
+            if (vehicleId != null) vehicle.setString(2, vehicleId);
+            try (ResultSet rows = vehicle.executeQuery()) {
+                return rows.next();
+            }
+        }
+    }
+
+    private void insertVehicleApplication(Connection connection, String applicationId, String vehicleId,
+                                          String ownerId, String applicationType, int fee,
+                                          String applicantName, String identificationNumber,
+                                          String programOrDepartment, String vehicleType, String plateNumber)
+            throws SQLException {
+        try (PreparedStatement application = connection.prepareStatement(
+                "INSERT INTO vehicle_applications (application_id, vehicle_id, owner_id, application_type, "
+                        + "fee_amount, applicant_name, identification_number, program_or_department, "
+                        + "vehicle_type, plate_number, application_status, rejection_reason) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', '')")) {
+            application.setString(1, applicationId);
+            application.setString(2, vehicleId);
+            application.setString(3, ownerId);
+            application.setString(4, applicationType);
+            application.setInt(5, fee);
+            application.setString(6, applicantName);
+            application.setString(7, identificationNumber);
+            application.setString(8, programOrDepartment);
+            application.setString(9, vehicleType);
+            application.setString(10, plateNumber);
+            application.executeUpdate();
+        }
+    }
+
+    private boolean hasVehicleHistory(Connection connection, String vehicleId) throws SQLException {
+        String[] queries = {
+                "SELECT application_id FROM vehicle_applications WHERE vehicle_id = ? LIMIT 1",
+                "SELECT record_id FROM parking_records WHERE vehicle_id = ? LIMIT 1",
+                "SELECT reservation_id FROM reservations WHERE vehicle_id = ? LIMIT 1",
+                "SELECT reminder_id FROM vehicle_reminders WHERE vehicle_id = ? LIMIT 1"
+        };
+        for (String sql : queries) {
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setString(1, vehicleId);
+                try (ResultSet rows = statement.executeQuery()) {
+                    if (rows.next()) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private LocalDate lockReminderVehicle(Connection connection, String vehicleId, String ownerId,
+                                          String plateNumber) throws SQLException {
+        try (PreparedStatement vehicle = connection.prepareStatement(
+                "SELECT expiration_date FROM vehicles WHERE vehicle_id = ? AND owner_id = ? "
+                        + "AND plate_number = ? AND registration_status = 'APPROVED' FOR UPDATE")) {
+            vehicle.setString(1, vehicleId);
+            vehicle.setString(2, ownerId);
+            vehicle.setString(3, plateNumber);
+            try (ResultSet rows = vehicle.executeQuery()) {
+                if (!rows.next()) return null;
+                Date expirationDate = rows.getDate("expiration_date");
+                return expirationDate == null ? null : expirationDate.toLocalDate();
+            }
+        }
+    }
+
+    private void insertVehicleReminder(Connection connection, VehicleReminder reminder,
+                                       String administratorId) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "INSERT INTO vehicle_reminders (vehicle_id, owner_id, plate_number, message, created_at, "
+                        + "is_manual, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)")) {
+            statement.setString(1, reminder.getVehicleId());
+            statement.setString(2, reminder.getOwnerId());
+            statement.setString(3, reminder.getPlateNumber());
+            statement.setString(4, reminder.getMessage());
+            statement.setTimestamp(5, Timestamp.valueOf(reminder.getCreatedAt()));
+            statement.setBoolean(6, reminder.isManual());
+            statement.setString(7, administratorId);
+            statement.executeUpdate();
+        }
     }
 
     private Vehicle mapVehicle(ResultSet results) throws SQLException {

@@ -164,8 +164,6 @@ public class ParkingService {
     private CampusMapLayout campusMapLayout = new CampusMapLayout();
 
     private UserAccount currentUser;
-    private int vehicleCounter = 3;
-    private int vehicleApplicationCounter = 1;
     private String lastLoginMessage = "";
 
     public ParkingService() {
@@ -302,8 +300,17 @@ public class ParkingService {
             replaceVehiclesForOwner(record.getUserId(), accountRepository.findVehiclesForOwner(record.getUserId()));
             replaceApplicationsForOwner(record.getUserId(),
                     accountRepository.findApplicationsForOwner(record.getUserId()));
+            replaceRemindersForOwner(record.getUserId(),
+                    accountRepository.findRemindersForOwner(record.getUserId()));
             replaceReservationsForRequester(record.getUserId(),
                     accountRepository.findReservationsForRequester(record.getUserId()));
+        } else if (record.getUserType() == UserType.PARKING_ADMINISTRATOR) {
+            vehicles.clear();
+            vehicles.addAll(accountRepository.findAllVehicles());
+            vehicleApplications.clear();
+            vehicleApplications.addAll(accountRepository.findAllApplications());
+            vehicleReminders.clear();
+            vehicleReminders.addAll(accountRepository.findAllVehicleReminders());
         } else if (record.getUserType() == UserType.VISITOR) {
             reservations.removeIf(reservation -> record.getUserId().equals(reservation.getRequesterId()));
             reservations.addAll(accountRepository.findReservationsForRequester(record.getUserId()));
@@ -342,6 +349,11 @@ public class ParkingService {
     private void replaceApplicationsForOwner(String ownerId, List<VehicleApplication> persistedApplications) {
         vehicleApplications.removeIf(application -> ownerId.equals(application.getOwnerId()));
         vehicleApplications.addAll(persistedApplications);
+    }
+
+    private void replaceRemindersForOwner(String ownerId, List<VehicleReminder> persistedReminders) {
+        vehicleReminders.removeIf(reminder -> ownerId.equals(reminder.getOwnerId()));
+        vehicleReminders.addAll(persistedReminders);
     }
 
     public String getLastLoginMessage() {
@@ -564,10 +576,11 @@ public class ParkingService {
 
     public int getPendingPaymentVerificationCount() {
         if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return 0;
-        int count = 0;
-        for (VehicleApplication application : vehicleApplications)
-            if ("PENDING_VERIFICATION".equalsIgnoreCase(application.getPaymentStatus())) count++;
-        return count;
+        try {
+            return accountRepository.countPendingVehiclePayments();
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to count pending vehicle payments.", ex);
+        }
     }
 
     public void logout() {
@@ -2079,27 +2092,36 @@ public class ParkingService {
             VehicleApplication previous = latestApplicationForVehicle(existingOwned.getVehicleId());
             if (previous != null && "REGISTRATION".equals(previous.getApplicationType())) fee = previous.getFeeAmount();
         }
-        String vehicleId;
-        Vehicle vehicle;
-        if (existingOwned != null) {
-            vehicle = existingOwned;
-            vehicleId = vehicle.getVehicleId();
+        String vehicleId = existingOwned == null ? AccountRepository.newId("VEH-") : existingOwned.getVehicleId();
+        String applicationId = AccountRepository.newId("VAPP-");
+        String persistenceResult;
+        try {
+            persistenceResult = accountRepository.createVehicleRegistration(vehicleId, applicationId,
+                    currentUser.getUserId(), existingOwned != null, currentUser.getUserType().getLabel(),
+                    fullName.trim(), identificationNumber.trim(), programOrDepartment.trim(),
+                    vehicleType.trim(), normalizedPlate, fee);
+        } catch (SQLException ex) {
+            return "Unable to save vehicle registration. Database error: " + ex.getMessage();
+        }
+        if (!"OK".equals(persistenceResult)) return vehiclePersistenceMessage(persistenceResult);
+
+        Vehicle vehicle = existingOwned;
+        if (vehicle == null) {
+            vehicle = new Vehicle(vehicleId, normalizedPlate, vehicleType.trim(),
+                    currentUser.getUserType().getLabel(), currentUser.getUserId(), null,
+                    "PENDING", null, "", fee == 0 ? "NOT_REQUIRED" : "NOT_SUBMITTED");
+            vehicles.add(vehicle);
+        } else {
             vehicle.setVehicleType(vehicleType.trim());
             vehicle.setRegistrationStatus("PENDING");
             vehicle.setApprovalDate(null);
             vehicle.setExpirationDate(null);
             vehicle.setRejectionReason("");
             vehicle.setPaymentStatus(fee == 0 ? "NOT_REQUIRED" : "NOT_SUBMITTED");
-        } else {
-            vehicleId = "VEH-" + vehicleCounter++;
-            vehicle = new Vehicle(vehicleId, normalizedPlate, vehicleType.trim(), currentUser.getUserType().getLabel(),
-                    currentUser.getUserId(), null, "PENDING", null, "", fee == 0 ? "NOT_REQUIRED" : "NOT_SUBMITTED");
-            vehicles.add(vehicle);
         }
-        VehicleApplication application = new VehicleApplication(nextVehicleApplicationId(), vehicleId,
+        vehicleApplications.add(new VehicleApplication(applicationId, vehicleId,
                 currentUser.getUserId(), "REGISTRATION", fullName.trim(), identificationNumber.trim(),
-                programOrDepartment.trim(), vehicleType.trim(), normalizedPlate, fee);
-        vehicleApplications.add(application);
+                programOrDepartment.trim(), vehicleType.trim(), normalizedPlate, fee));
         return "OK";
     }
 
@@ -2137,7 +2159,17 @@ public class ParkingService {
             }
         }
         int fee = vehicle.isExpired() ? EXPIRED_RENEWAL_FEE : 0;
-        vehicleApplications.add(new VehicleApplication(nextVehicleApplicationId(), vehicleId,
+        String applicationId = AccountRepository.newId("VAPP-");
+        String persistenceResult;
+        try {
+            persistenceResult = accountRepository.createVehicleRenewal(applicationId, vehicleId,
+                    currentUser.getUserId(), fullName.trim(), identificationNumber.trim(),
+                    programOrDepartment.trim(), vehicleType.trim(), normalizedPlate, fee);
+        } catch (SQLException ex) {
+            return "Unable to save the vehicle renewal. Database error: " + ex.getMessage();
+        }
+        if (!"OK".equals(persistenceResult)) return vehiclePersistenceMessage(persistenceResult);
+        vehicleApplications.add(new VehicleApplication(applicationId, vehicleId,
                 currentUser.getUserId(), "RENEWAL", fullName.trim(), identificationNumber.trim(),
                 programOrDepartment.trim(), vehicleType.trim(), normalizedPlate, fee));
         return "OK";
@@ -2147,8 +2179,6 @@ public class ParkingService {
         return currentUser != null && (currentUser.getUserType() == UserType.STUDENT
                 || currentUser.getUserType() == UserType.SCHOOL_PERSONNEL);
     }
-
-    private String nextVehicleApplicationId() { return "VAPP-" + vehicleApplicationCounter++; }
 
     private Vehicle findOwnedVehicle(String vehicleId) {
         if (!isVehicleOwnerRole() || isBlank(vehicleId)) return null;
@@ -2182,6 +2212,31 @@ public class ParkingService {
         return latest;
     }
 
+    private String vehiclePersistenceMessage(String status) {
+        return switch (status) {
+            case "ACCOUNT_UNAVAILABLE" -> "The approved Student or School Personnel account could not be verified.";
+            case "VEHICLE_NOT_FOUND" -> "Vehicle record not found.";
+            case "VEHICLE_NOT_REJECTED" -> "Only a rejected vehicle registration can be resubmitted.";
+            case "VEHICLE_NOT_RENEWABLE" -> "Only an approved or expired vehicle can be renewed.";
+            case "VEHICLE_NOT_PENDING" -> "Vehicle registration is no longer pending.";
+            case "APPLICATION_NOT_FOUND" -> "Application not found.";
+            case "APPLICATION_NOT_PENDING" -> "This application is no longer pending.";
+            case "APPLICATION_NOT_SUPPORTED" -> "This application type cannot be reviewed here.";
+            case "APPLICATION_PENDING" -> "An application for this vehicle is already awaiting review.";
+            case "PAYMENT_NOT_REQUIRED" -> "This application does not require payment.";
+            case "PAYMENT_ALREADY_SUBMITTED" -> "Payment is already awaiting verification or has been verified.";
+            case "PAYMENT_NOT_PENDING" -> "No payment is awaiting verification.";
+            case "PAYMENT_NOT_VERIFIED" -> "Verify the required payment before approving this application.";
+            case "DUPLICATE_PLATE" -> "That plate number is already registered.";
+            case "FEE_CHANGED" -> "The fee changed because the vehicle status was updated. Refresh and try again.";
+            case "REMINDER_ALREADY_SENT" -> "A reminder was already sent today.";
+            case "VEHICLE_NOT_REMINDABLE" -> "Only an approved, unexpired vehicle within seven days of expiration can receive a reminder.";
+            case "VEHICLE_HAS_HISTORY" -> "This vehicle has application or parking history and cannot be physically deleted.";
+            case "VEHICLE_NOT_EDITABLE" -> "Pending, rejected, or expired vehicle details must be handled through registration or renewal.";
+            default -> "The vehicle operation could not be completed (database status: " + status + ").";
+        };
+    }
+
     private boolean canManageApplication(VehicleApplication application) {
         return application != null && currentUser != null
                 && (currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR
@@ -2194,14 +2249,15 @@ public class ParkingService {
             List<VehicleApplication> persisted = currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR
                     ? accountRepository.findAllApplications()
                     : accountRepository.findApplicationsForOwner(currentUser.getUserId());
-            Map<String, VehicleApplication> visible = new HashMap<>();
-            for (VehicleApplication application : persisted)
-                visible.put(application.getApplicationId(), application.copy());
             if (currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR) {
-                for (VehicleApplication application : vehicleApplications)
-                    visible.putIfAbsent(application.getApplicationId(), application.copy());
+                vehicleApplications.clear();
+                vehicleApplications.addAll(persisted);
+            } else {
+                replaceApplicationsForOwner(currentUser.getUserId(), persisted);
             }
-            return Collections.unmodifiableList(new ArrayList<>(visible.values()));
+            List<VehicleApplication> visible = new ArrayList<>();
+            for (VehicleApplication application : persisted) visible.add(application.copy());
+            return Collections.unmodifiableList(visible);
         } catch (SQLException ex) {
             throw new DatabaseException("Unable to load vehicle applications.", ex);
         }
@@ -2239,6 +2295,13 @@ public class ParkingService {
         } catch (IOException ex) {
             return "The receipt image could not be read. Choose another image.";
         }
+        try {
+            String result = accountRepository.submitVehiclePayment(applicationId, currentUser.getUserId(),
+                    paymentMethod, referenceNumber.trim(), receiptImage);
+            if (!"OK".equals(result)) return vehiclePersistenceMessage(result);
+        } catch (SQLException ex) {
+            return "Unable to save the payment proof. Database error: " + ex.getMessage();
+        }
         application.setPayment(paymentMethod, referenceNumber.trim(), receiptImage);
         Vehicle vehicle = findStoredVehicle(application.getVehicleId());
         if (vehicle != null) vehicle.setPaymentStatus("PENDING_VERIFICATION");
@@ -2251,6 +2314,13 @@ public class ParkingService {
         if (application == null) return "Application not found.";
         if (!"PENDING".equalsIgnoreCase(application.getStatus())) return "This application is no longer pending.";
         if (!"PENDING_VERIFICATION".equalsIgnoreCase(application.getPaymentStatus())) return "No payment is awaiting verification.";
+        String result;
+        try {
+            result = accountRepository.reviewVehiclePayment(applicationId, currentUser.getUserId(), true, "");
+        } catch (SQLException ex) {
+            return "Unable to verify the payment. Database error: " + ex.getMessage();
+        }
+        if (!"OK".equals(result)) return vehiclePersistenceMessage(result);
         application.setPaymentStatus("VERIFIED");
         Vehicle vehicle = findStoredVehicle(application.getVehicleId());
         if (vehicle != null) vehicle.setPaymentStatus("VERIFIED");
@@ -2263,6 +2333,14 @@ public class ParkingService {
         if (application == null) return "Application not found.";
         if (!"PENDING_VERIFICATION".equalsIgnoreCase(application.getPaymentStatus())) return "No payment is awaiting verification.";
         if (isBlank(reason)) return "Enter a reason so the owner can correct and resubmit the payment.";
+        String result;
+        try {
+            result = accountRepository.reviewVehiclePayment(applicationId, currentUser.getUserId(),
+                    false, reason.trim());
+        } catch (SQLException ex) {
+            return "Unable to reject the payment. Database error: " + ex.getMessage();
+        }
+        if (!"OK".equals(result)) return vehiclePersistenceMessage(result);
         application.setPaymentStatus("REJECTED");
         application.setPaymentRejectionReason(reason.trim());
         Vehicle vehicle = findStoredVehicle(application.getVehicleId());
@@ -2295,11 +2373,20 @@ public class ParkingService {
                 && !"APPROVED".equalsIgnoreCase(vehicle.getRegistrationStatus())
                 && !"EXPIRED".equalsIgnoreCase(vehicle.getRegistrationStatus())) return "Only an approved or expired vehicle can be renewed.";
 
+        LocalDate approvalDate = LocalDate.now();
+        String result;
+        try {
+            result = accountRepository.reviewVehicleApplication(applicationId, currentUser.getUserId(),
+                    true, "", approvalDate);
+        } catch (SQLException ex) {
+            return "Unable to approve the vehicle application. Database error: " + ex.getMessage();
+        }
+        if (!"OK".equals(result)) return vehiclePersistenceMessage(result);
         vehicle.setPlateNumber(application.getPlateNumber());
         vehicle.setVehicleType(application.getVehicleType());
         vehicle.setRegistrationStatus("APPROVED");
-        vehicle.setApprovalDate(LocalDate.now());
-        vehicle.setExpirationDate(LocalDate.now().plusMonths(5));
+        vehicle.setApprovalDate(approvalDate);
+        vehicle.setExpirationDate(approvalDate.plusMonths(5));
         vehicle.setRejectionReason("");
         vehicle.setPaymentStatus(application.getFeeAmount() == 0 ? "NOT_REQUIRED" : "VERIFIED");
         application.setStatus("APPROVED");
@@ -2316,6 +2403,14 @@ public class ParkingService {
         }
         if (!"PENDING".equalsIgnoreCase(application.getStatus())) return "This application is already " + application.getStatus() + ".";
         if (isBlank(reason)) return "A rejection reason is required.";
+        String result;
+        try {
+            result = accountRepository.reviewVehicleApplication(applicationId, currentUser.getUserId(),
+                    false, reason.trim(), LocalDate.now());
+        } catch (SQLException ex) {
+            return "Unable to reject the vehicle application. Database error: " + ex.getMessage();
+        }
+        if (!"OK".equals(result)) return vehiclePersistenceMessage(result);
         application.setStatus("REJECTED");
         application.setRejectionReason(reason.trim());
         if ("REGISTRATION".equals(application.getApplicationType())) {
@@ -2340,12 +2435,32 @@ public class ParkingService {
                     && reminder.getCreatedAt().toLocalDate().equals(today)) return "A reminder was already sent today.";
         }
         String message = "Registration for " + vehicle.getPlateNumber() + " expires on " + vehicle.getExpirationDate() + ". Please submit a renewal.";
-        vehicleReminders.add(new VehicleReminder(vehicleId, vehicle.getOwnerId(), vehicle.getPlateNumber(), message, true));
+        VehicleReminder reminder = new VehicleReminder(vehicleId, vehicle.getOwnerId(),
+                vehicle.getPlateNumber(), message, true);
+        String result;
+        try {
+            result = accountRepository.createManualVehicleReminder(reminder, currentUser.getUserId());
+        } catch (SQLException ex) {
+            return "Unable to save the expiration reminder. Database error: " + ex.getMessage();
+        }
+        if (!"OK".equals(result)) return vehiclePersistenceMessage(result);
+        vehicleReminders.add(reminder);
         return "OK";
     }
 
     public String getVehicleReminderMessage() {
         if (currentUser == null || currentUser.getUserType() == UserType.VISITOR) return null;
+        try {
+            if (currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR) {
+                vehicleReminders.clear();
+                vehicleReminders.addAll(accountRepository.findAllVehicleReminders());
+            } else {
+                replaceRemindersForOwner(currentUser.getUserId(),
+                        accountRepository.findRemindersForOwner(currentUser.getUserId()));
+            }
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to load vehicle expiration reminders.", ex);
+        }
         processAutomaticVehicleReminders();
         for (int i = vehicleReminders.size() - 1; i >= 0; i--) {
             VehicleReminder reminder = vehicleReminders.get(i);
@@ -2363,7 +2478,13 @@ public class ParkingService {
             if (daysUntilExpiry < 0 || daysUntilExpiry > 7 || hasReminderForVehicle(vehicle.getVehicleId())) continue;
             String message = "Registration for " + vehicle.getPlateNumber() + " expires in " + daysUntilExpiry
                     + " day" + (daysUntilExpiry == 1 ? "" : "s") + " on " + vehicle.getExpirationDate() + ". Please submit a renewal.";
-            vehicleReminders.add(new VehicleReminder(vehicle.getVehicleId(), vehicle.getOwnerId(), vehicle.getPlateNumber(), message, false));
+            VehicleReminder reminder = new VehicleReminder(vehicle.getVehicleId(), vehicle.getOwnerId(),
+                    vehicle.getPlateNumber(), message, false);
+            try {
+                if (accountRepository.createAutomaticVehicleReminder(reminder)) vehicleReminders.add(reminder);
+            } catch (SQLException ex) {
+                throw new DatabaseException("Unable to save an automatic vehicle expiration reminder.", ex);
+            }
         }
     }
 
@@ -2435,15 +2556,25 @@ public class ParkingService {
     public List<Vehicle> getVehicles() {
         if (currentUser == null || currentUser.getUserType() == UserType.VISITOR) return Collections.emptyList();
         try {
-            List<Vehicle> persisted = currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR
+            boolean administrator = currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR;
+            List<Vehicle> persisted = administrator
                     ? accountRepository.findAllVehicles()
                     : accountRepository.findVehiclesForOwner(currentUser.getUserId());
-            Map<String, Vehicle> visible = new HashMap<>();
-            for (Vehicle vehicle : persisted) visible.put(vehicle.getVehicleId(), vehicle.copy());
-            if (currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR) {
-                for (Vehicle vehicle : vehicles) visible.putIfAbsent(vehicle.getVehicleId(), vehicle.copy());
+            List<VehicleApplication> persistedApplications = administrator
+                    ? accountRepository.findAllApplications()
+                    : accountRepository.findApplicationsForOwner(currentUser.getUserId());
+            if (administrator) {
+                vehicles.clear();
+                vehicles.addAll(persisted);
+                vehicleApplications.clear();
+                vehicleApplications.addAll(persistedApplications);
+            } else {
+                replaceVehiclesForOwner(currentUser.getUserId(), persisted);
+                replaceApplicationsForOwner(currentUser.getUserId(), persistedApplications);
             }
-            return Collections.unmodifiableList(new ArrayList<>(visible.values()));
+            List<Vehicle> visible = new ArrayList<>();
+            for (Vehicle vehicle : persisted) visible.add(vehicle.copy());
+            return Collections.unmodifiableList(visible);
         } catch (SQLException ex) {
             throw new DatabaseException("Unable to load registered vehicles.", ex);
         }
@@ -2464,7 +2595,15 @@ public class ParkingService {
             return "Edit the plate or vehicle type only. Expiration dates can change only after an approved renewal.";
         }
         for (Vehicle other : vehicles) if (!other.getVehicleId().equals(vehicleId) && other.getPlateNumber().equalsIgnoreCase(plate.trim())) return "That plate number is already registered.";
-        vehicle.setPlateNumber(plate.trim().toUpperCase());
+        String normalizedPlate = plate.trim().toUpperCase(Locale.ROOT);
+        String result;
+        try {
+            result = accountRepository.updateVehicle(vehicleId, normalizedPlate, type.trim(), expiry);
+        } catch (SQLException ex) {
+            return "Unable to update the vehicle. Database error: " + ex.getMessage();
+        }
+        if (!"OK".equals(result)) return vehiclePersistenceMessage(result);
+        vehicle.setPlateNumber(normalizedPlate);
         vehicle.setVehicleType(type.trim());
         return "OK";
     }
@@ -2481,6 +2620,13 @@ public class ParkingService {
                 return "This vehicle has an unresolved registration or payment review and cannot be removed.";
             }
         }
+        String result;
+        try {
+            result = accountRepository.deleteVehicle(vehicleId);
+        } catch (SQLException ex) {
+            return "Unable to remove the vehicle. Database error: " + ex.getMessage();
+        }
+        if (!"OK".equals(result)) return vehiclePersistenceMessage(result);
         vehicles.remove(vehicle);
         return "OK";
     }
