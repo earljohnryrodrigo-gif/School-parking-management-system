@@ -2,6 +2,7 @@ package ui;
 
 import model.CampusMapLayout;
 import model.UserType;
+import database.DatabaseException;
 import service.ParkingService;
 
 import javax.swing.*;
@@ -151,7 +152,14 @@ public final class CampusParkingMapPanel extends JPanel {
                     if (draggingId == null || !canEdit()) return;
                     double x = Math.max(0.12, Math.min(0.88, e.getX() / (double) getWidth()));
                     double y = Math.max(0.12, Math.min(0.88, e.getY() / (double) getHeight()));
-                    if (service.moveCampusMapLandmark(draggingId, x, y)) refreshLayout();
+                    try {
+                        if (service.moveCampusMapLandmark(draggingId, x, y)) refreshLayout();
+                    } catch (DatabaseException ex) {
+                        draggingId = null;
+                        JOptionPane.showMessageDialog(CampusParkingMapPanel.this,
+                                "Unable to save the map position. The previous location was retained.",
+                                "Map Update Failed", JOptionPane.ERROR_MESSAGE);
+                    }
                 }
                 @Override public void mouseReleased(MouseEvent e) { draggingId = null; }
             };

@@ -3,11 +3,14 @@ package database;
 import model.Reservation;
 import model.ParkingRecord;
 import model.ParkingSlot;
+import model.CampusMapLayout;
 import model.UserType;
 import model.Vehicle;
 import model.VehicleApplication;
 import model.VehicleReminder;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.sql.Connection;
 import java.sql.Date;
 import java.sql.PreparedStatement;
@@ -18,7 +21,10 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /** Database operations for account and initial-registration workflows. */
@@ -1192,6 +1198,46 @@ public final class AccountRepository {
         return reservations;
     }
 
+    public Map<String, CampusMapLayout.Point> findCampusMapLandmarks() throws SQLException {
+        Map<String, CampusMapLayout.Point> landmarks = new LinkedHashMap<>();
+        String sql = "SELECT landmark_id, x_coordinate, y_coordinate "
+                + "FROM campus_map_landmarks ORDER BY landmark_id";
+        try (Connection connection = DatabaseConnection.getConnection();
+             PreparedStatement statement = connection.prepareStatement(sql);
+             ResultSet results = statement.executeQuery()) {
+            while (results.next()) {
+                landmarks.put(results.getString("landmark_id"),
+                        new CampusMapLayout.Point(results.getBigDecimal("x_coordinate").doubleValue(),
+                                results.getBigDecimal("y_coordinate").doubleValue()));
+            }
+        }
+        return Collections.unmodifiableMap(landmarks);
+    }
+
+    public CampusMapLayout.Point saveCampusMapLandmark(String landmarkId, double x, double y,
+                                                       String administratorId) throws SQLException {
+        BigDecimal xCoordinate = mapCoordinate(x);
+        BigDecimal yCoordinate = mapCoordinate(y);
+        inCampusMapTransaction(connection -> {
+            lockCampusMapAdministrator(connection, administratorId);
+            upsertCampusMapLandmark(connection, landmarkId, xCoordinate, yCoordinate, administratorId);
+        });
+        return new CampusMapLayout.Point(xCoordinate.doubleValue(), yCoordinate.doubleValue());
+    }
+
+    public void resetCampusMapLandmarks(CampusMapLayout defaultLayout, String administratorId)
+            throws SQLException {
+        if (defaultLayout == null) throw new IllegalArgumentException("The default campus map layout is required.");
+        inCampusMapTransaction(connection -> {
+            lockCampusMapAdministrator(connection, administratorId);
+            for (Map.Entry<String, CampusMapLayout.Point> entry : defaultLayout.getLocations().entrySet()) {
+                CampusMapLayout.Point point = entry.getValue();
+                upsertCampusMapLandmark(connection, entry.getKey(),
+                        mapCoordinate(point.getX()), mapCoordinate(point.getY()), administratorId);
+            }
+        });
+    }
+
     public List<ParkingSlot> findAllParkingSlots() throws SQLException {
         String sql = "SELECT slot_number, slot_type, zone_type, is_active FROM parking_slots ORDER BY slot_number";
         List<ParkingSlot> slots = new ArrayList<>();
@@ -1962,6 +2008,87 @@ public final class AccountRepository {
             throws SQLException {
         if (value == null) statement.setNull(parameter, java.sql.Types.TIMESTAMP);
         else statement.setTimestamp(parameter, Timestamp.valueOf(value));
+    }
+
+    private BigDecimal mapCoordinate(double value) throws SQLException {
+        if (!Double.isFinite(value)) throw new SQLException("Campus map coordinates must be finite.");
+        BigDecimal coordinate = BigDecimal.valueOf(value).setScale(4, RoundingMode.HALF_UP);
+        if (coordinate.compareTo(new BigDecimal("0.1200")) < 0
+                || coordinate.compareTo(new BigDecimal("0.8800")) > 0) {
+            throw new SQLException("Campus map coordinates must be between 0.12 and 0.88.");
+        }
+        return coordinate;
+    }
+
+    private void lockCampusMapAdministrator(Connection connection, String administratorId)
+            throws SQLException {
+        String sql = "SELECT user_id FROM user_accounts WHERE user_id = ? "
+                + "AND user_role = 'PARKING_ADMINISTRATOR' AND registration_status = 'APPROVED' FOR UPDATE";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, administratorId);
+            try (ResultSet results = statement.executeQuery()) {
+                if (!results.next()) throw new SQLException("An approved Parking Administrator is required.");
+            }
+        }
+    }
+
+    private void upsertCampusMapLandmark(Connection connection, String landmarkId, BigDecimal x,
+                                         BigDecimal y, String administratorId) throws SQLException {
+        String sql = "INSERT INTO campus_map_landmarks "
+                + "(landmark_id, x_coordinate, y_coordinate, updated_by) VALUES (?, ?, ?, ?) "
+                + "ON DUPLICATE KEY UPDATE x_coordinate = ?, y_coordinate = ?, updated_by = ?";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, landmarkId);
+            statement.setBigDecimal(2, x);
+            statement.setBigDecimal(3, y);
+            statement.setString(4, administratorId);
+            statement.setBigDecimal(5, x);
+            statement.setBigDecimal(6, y);
+            statement.setString(7, administratorId);
+            statement.executeUpdate();
+        }
+    }
+
+    private void inCampusMapTransaction(SqlWork work) throws SQLException {
+        try (Connection connection = DatabaseConnection.getConnection()) {
+            boolean lockAcquired = false;
+            try {
+                try (PreparedStatement statement = connection.prepareStatement(
+                        "SELECT GET_LOCK('parking_kaboss_campus_map_layout', 10)");
+                     ResultSet results = statement.executeQuery()) {
+                    if (!results.next() || results.getInt(1) != 1) {
+                        throw new SQLException("Timed out waiting to update the campus map layout.");
+                    }
+                    lockAcquired = true;
+                }
+
+                boolean previousAutoCommit = connection.getAutoCommit();
+                connection.setAutoCommit(false);
+                try {
+                    work.run(connection);
+                    connection.commit();
+                } catch (SQLException | RuntimeException ex) {
+                    try {
+                        connection.rollback();
+                    } catch (SQLException rollbackError) {
+                        ex.addSuppressed(rollbackError);
+                    }
+                    throw ex;
+                } finally {
+                    connection.setAutoCommit(previousAutoCommit);
+                }
+            } finally {
+                if (lockAcquired) {
+                    try (PreparedStatement statement = connection.prepareStatement(
+                            "SELECT RELEASE_LOCK('parking_kaboss_campus_map_layout')");
+                         ResultSet results = statement.executeQuery()) {
+                        if (!results.next() || results.getInt(1) != 1) {
+                            throw new SQLException("Unable to release the campus map update lock.");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private void inTransaction(SqlWork work) throws SQLException {

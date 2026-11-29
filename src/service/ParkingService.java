@@ -185,6 +185,7 @@ public class ParkingService {
                 new ParkingSlot("V-02", "Standard", "Visitor", true));
         try {
             accountRepository.ensureParkingSlots(defaults);
+            campusMapLayout = loadCampusMapLayout();
             slots.addAll(accountRepository.findAllParkingSlots());
             reservations.addAll(accountRepository.findAllReservations());
             records.addAll(accountRepository.findAllParkingRecords());
@@ -192,6 +193,16 @@ public class ParkingService {
         } catch (SQLException ex) {
             throw new DatabaseException("Unable to load persisted parking state.", ex);
         }
+    }
+
+    private CampusMapLayout loadCampusMapLayout() throws SQLException {
+        CampusMapLayout restored = new CampusMapLayout();
+        for (Map.Entry<String, CampusMapLayout.Point> entry
+                : accountRepository.findCampusMapLandmarks().entrySet()) {
+            CampusMapLayout.Point point = entry.getValue();
+            restored.setLocation(entry.getKey(), point.getX(), point.getY());
+        }
+        return restored;
     }
 
     private void restorePersistedSlotState() {
@@ -592,21 +603,40 @@ public class ParkingService {
     }
 
     /** Campus map is a location guide only and contains no parking availability data. */
-    public CampusMapLayout getCampusMapLayout() {
+    public synchronized CampusMapLayout getCampusMapLayout() {
         if (currentUser == null) return null;
         return campusMapLayout.copy();
     }
 
-    /** Only an Administrator can adjust the in-memory campus guide layout. */
-    public boolean moveCampusMapLandmark(String landmarkId, double x, double y) {
+    /** Only an Administrator can persist and adjust the campus guide layout. */
+    public synchronized boolean moveCampusMapLandmark(String landmarkId, double x, double y) {
         if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return false;
-        return campusMapLayout.setLocation(landmarkId, x, y);
+        String administratorId = currentUser.getUserId();
+        if (!Double.isFinite(x) || !Double.isFinite(y)) return false;
+        CampusMapLayout updatedLayout = campusMapLayout.copy();
+        if (!updatedLayout.setLocation(landmarkId, x, y)) return false;
+        CampusMapLayout.Point requested = updatedLayout.getLocation(landmarkId);
+        try {
+            CampusMapLayout.Point persisted = accountRepository.saveCampusMapLandmark(
+                    landmarkId, requested.getX(), requested.getY(), administratorId);
+            campusMapLayout.setLocation(landmarkId, persisted.getX(), persisted.getY());
+            return true;
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to save the campus map landmark position.", ex);
+        }
     }
 
-    public boolean resetCampusMapLayout() {
+    public synchronized boolean resetCampusMapLayout() {
         if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return false;
-        campusMapLayout = new CampusMapLayout();
-        return true;
+        String administratorId = currentUser.getUserId();
+        CampusMapLayout defaults = new CampusMapLayout();
+        try {
+            accountRepository.resetCampusMapLandmarks(defaults, administratorId);
+            campusMapLayout = defaults;
+            return true;
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to reset the campus map landmark positions.", ex);
+        }
     }
 
     public List<UserAccount> getAccounts() {
