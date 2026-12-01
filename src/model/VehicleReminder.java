@@ -12,12 +12,22 @@ public final class VehicleReminder {
     private final boolean manual;
 
     public VehicleReminder(String vehicleId, String ownerId, String plateNumber, String message, boolean manual) {
+        this(vehicleId, ownerId, plateNumber, message, LocalDateTime.now(), manual);
+    }
+
+    private VehicleReminder(String vehicleId, String ownerId, String plateNumber, String message,
+                            LocalDateTime createdAt, boolean manual) {
         this.vehicleId = vehicleId;
         this.ownerId = ownerId;
         this.plateNumber = plateNumber;
         this.message = message;
         this.manual = manual;
-        this.createdAt = LocalDateTime.now();
+        this.createdAt = createdAt;
+    }
+
+    public static VehicleReminder fromDatabase(String vehicleId, String ownerId, String plateNumber,
+                                               String message, LocalDateTime createdAt, boolean manual) {
+        return new VehicleReminder(vehicleId, ownerId, plateNumber, message, createdAt, manual);
     }
 
     public String getVehicleId() { return vehicleId; }

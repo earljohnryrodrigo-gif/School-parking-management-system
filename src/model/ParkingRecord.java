@@ -8,29 +8,42 @@ public class ParkingRecord {
 
     private final String recordId;
     private final String vehicleId;
+    private final String reservationId;
     private final String slotNumber;
     private final String visitorId;
+    private final String holderId;
+    private final String plateNumberSnapshot;
+    private final UserType userType;
     private LocalDateTime entryTime;
     private LocalDateTime exitTime;
     private boolean surrenderedVisitorId;
 
     public ParkingRecord(String recordId, String vehicleId, String slotNumber, String visitorId) {
+        this(recordId, visitorId, vehicleId, null, slotNumber, vehicleId, null,
+                LocalDateTime.now(), null, false, null);
+    }
+
+    public ParkingRecord(String recordId, String userId, String holderId, String vehicleId,
+                         String reservationId, String slotNumber, String plateNumberSnapshot,
+                         LocalDateTime entryTime, LocalDateTime exitTime,
+                         boolean surrenderedVisitorId, UserType userType) {
         this.recordId = recordId;
         this.vehicleId = vehicleId;
+        this.reservationId = reservationId;
         this.slotNumber = slotNumber;
-        this.visitorId = visitorId;
-        this.entryTime = LocalDateTime.now();
-        this.exitTime = null;
-        this.surrenderedVisitorId = false;
+        this.visitorId = userId;
+        this.holderId = holderId == null ? userId : holderId;
+        this.plateNumberSnapshot = plateNumberSnapshot;
+        this.userType = userType;
+        this.entryTime = entryTime;
+        this.exitTime = exitTime;
+        this.surrenderedVisitorId = surrenderedVisitorId;
     }
 
     /** Returns a detached view so callers cannot change stored entry and exit times. */
     public ParkingRecord copy() {
-        ParkingRecord copy = new ParkingRecord(recordId, vehicleId, slotNumber, visitorId);
-        copy.entryTime = entryTime;
-        copy.exitTime = exitTime;
-        copy.surrenderedVisitorId = surrenderedVisitorId;
-        return copy;
+        return new ParkingRecord(recordId, visitorId, holderId, vehicleId, reservationId,
+                slotNumber, plateNumberSnapshot, entryTime, exitTime, surrenderedVisitorId, userType);
     }
 
     public String getRecordId() {
@@ -41,12 +54,28 @@ public class ParkingRecord {
         return vehicleId;
     }
 
+    public String getReservationId() {
+        return reservationId;
+    }
+
     public String getSlotNumber() {
         return slotNumber;
     }
 
     public String getVisitorId() {
         return visitorId;
+    }
+
+    public String getHolderId() {
+        return holderId;
+    }
+
+    public String getPlateNumberSnapshot() {
+        return plateNumberSnapshot;
+    }
+
+    public UserType getUserType() {
+        return userType;
     }
 
     public LocalDateTime getEntryTime() {
@@ -76,6 +105,10 @@ public class ParkingRecord {
 
     public void recordExit() {
         this.exitTime = LocalDateTime.now();
+    }
+
+    public void recordExit(LocalDateTime time) {
+        this.exitTime = time;
     }
 
     public void markVisitorIdSurrendered(boolean surrendered) {

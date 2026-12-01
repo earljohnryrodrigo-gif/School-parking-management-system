@@ -41,6 +41,43 @@ public class VehicleApplication {
         this.paymentStatus = feeAmount == 0 ? "NOT_REQUIRED" : "NOT_SUBMITTED";
     }
 
+    private VehicleApplication(String applicationId, String vehicleId, String ownerId, String applicationType,
+                               String applicantName, String identificationNumber, String programOrDepartment,
+                               String vehicleType, String plateNumber, int feeAmount, LocalDateTime submittedAt,
+                               String status, String rejectionReason, String paymentStatus, String paymentMethod,
+                               String paymentReference, byte[] receiptImage, String paymentRejectionReason) {
+        this.applicationId = applicationId;
+        this.vehicleId = vehicleId;
+        this.ownerId = ownerId;
+        this.applicationType = applicationType;
+        this.applicantName = applicantName;
+        this.identificationNumber = identificationNumber;
+        this.programOrDepartment = programOrDepartment;
+        this.vehicleType = vehicleType;
+        this.plateNumber = plateNumber;
+        this.feeAmount = feeAmount;
+        this.submittedAt = submittedAt;
+        this.status = status;
+        this.rejectionReason = rejectionReason == null ? "" : rejectionReason;
+        this.paymentStatus = paymentStatus;
+        this.paymentMethod = paymentMethod == null ? "" : paymentMethod;
+        this.paymentReference = paymentReference == null ? "" : paymentReference;
+        this.receiptImage = receiptImage == null ? null : Arrays.copyOf(receiptImage, receiptImage.length);
+        this.paymentRejectionReason = paymentRejectionReason == null ? "" : paymentRejectionReason;
+    }
+
+    public static VehicleApplication fromDatabase(
+            String applicationId, String vehicleId, String ownerId, String applicationType,
+            String applicantName, String identificationNumber, String programOrDepartment,
+            String vehicleType, String plateNumber, int feeAmount, LocalDateTime submittedAt,
+            String status, String rejectionReason, String paymentStatus, String paymentMethod,
+            String paymentReference, byte[] receiptImage, String paymentRejectionReason) {
+        return new VehicleApplication(applicationId, vehicleId, ownerId, applicationType,
+                applicantName, identificationNumber, programOrDepartment, vehicleType, plateNumber,
+                feeAmount, submittedAt, status, rejectionReason, paymentStatus, paymentMethod,
+                paymentReference, receiptImage, paymentRejectionReason);
+    }
+
     private VehicleApplication(VehicleApplication source) {
         this(source.applicationId, source.vehicleId, source.ownerId, source.applicationType,
                 source.applicantName, source.identificationNumber, source.programOrDepartment,

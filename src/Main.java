@@ -1,5 +1,5 @@
 import service.ParkingService;
-import ui.AccountTypeSelectionPanel;
+import database.DatabaseException;
 import ui.DashboardPanel;
 import ui.LoginPanel;
 import ui.SignupPanel;
@@ -11,7 +11,14 @@ public class Main {
     public static void main(String[] args) {
         SwingUtilities.invokeLater(() -> {
             ui.Theme.installDefaults();
-            ParkingService service = new ParkingService();
+            ParkingService service;
+            try {
+                service = new ParkingService();
+            } catch (DatabaseException ex) {
+                JOptionPane.showMessageDialog(null, ex.getMessage(),
+                        "Database Error", JOptionPane.ERROR_MESSAGE);
+                return;
+            }
             JFrame frame = new JFrame("Parking-ka-BOSS");
             frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
             frame.setUndecorated(false);
@@ -32,17 +39,9 @@ public class Main {
                 dashboard[0].refreshAll();
                 cards.show(root, "DASHBOARD");
             };
-            AccountTypeSelectionPanel selection = new AccountTypeSelectionPanel(
-                    () -> cards.show(root, "LOGIN"), type -> cards.show(root, "SIGNUP_" + type.name()));
-            root.add(selection, "ACCOUNT_TYPES");
-            root.add(new SignupPanel(service, model.UserType.STUDENT,
-                    () -> cards.show(root, "ACCOUNT_TYPES"), null, showDashboard), "SIGNUP_STUDENT");
-            root.add(new SignupPanel(service, model.UserType.SCHOOL_PERSONNEL,
-                    () -> cards.show(root, "ACCOUNT_TYPES"), null, showDashboard), "SIGNUP_SCHOOL_PERSONNEL");
-            root.add(new ui.VisitorSignupPanel(service,
-                    () -> cards.show(root, "ACCOUNT_TYPES")), "SIGNUP_VISITOR");
-            root.add(new LoginPanel(service, () -> cards.show(root, "ACCOUNT_TYPES"),
-                    () -> cards.show(root, "ACCOUNT_TYPES"), showDashboard), "LOGIN");
+            Runnable showSignup = () -> cards.show(root, "SIGNUP");
+            root.add(new SignupPanel(service, () -> cards.show(root, "LOGIN")), "SIGNUP");
+            root.add(new LoginPanel(service, showSignup, showDashboard), "LOGIN");
             DashboardPanel mainDashboard = new DashboardPanel(service, () -> cards.show(root, "LOGIN"));
             dashboard[0] = mainDashboard;
             root.add(mainDashboard, "DASHBOARD");

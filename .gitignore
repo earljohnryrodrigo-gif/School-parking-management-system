@@ -5,3 +5,15 @@ build/
 # Temporary error logs
 compile_errors.txt
 errors.txt
+# Compiled output
+bin/
+out/
+*.class
+
+# Private configuration
+.env
+.env.*
+!.env.example
+
+# Logs and temporary files
+*.log

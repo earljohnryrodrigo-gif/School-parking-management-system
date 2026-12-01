@@ -1,6 +1,7 @@
 package ui;
 
 import service.ParkingService;
+import database.DatabaseException;
 
 import javax.swing.*;
 import java.awt.*;
@@ -175,7 +176,13 @@ public class LoginPanel extends JPanel {
         }
 
         // Auto-identify user role from the registered account -- no user type selection needed
-        ParkingService.UserAccount account = service.login(name, pass);
+        ParkingService.UserAccount account;
+        try {
+            account = service.login(name, pass);
+        } catch (DatabaseException ex) {
+            showInlineError(ex.getMessage());
+            return;
+        }
 
         if (account != null) {
             nameField.setText("");
@@ -187,10 +194,10 @@ public class LoginPanel extends JPanel {
         } else {
             String registrationMessage = service.getLastLoginMessage();
             if (registrationMessage.isBlank()) {
-                showInlineError("Invalid credentials.\n(Demo accounts: admin, student1, staff1, visitor1 | pass: 1234)");
+                showInlineError("Invalid username or password.");
             } else {
                 JOptionPane.showMessageDialog(this, registrationMessage,
-                        "Student Registration", JOptionPane.WARNING_MESSAGE);
+                        "Login Blocked", JOptionPane.WARNING_MESSAGE);
                 showInlineError(registrationMessage);
             }
         }

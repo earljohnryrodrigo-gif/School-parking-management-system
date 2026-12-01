@@ -5,6 +5,7 @@ public class ParkingSlot {
     private String slotType;
     private String zoneType; // Student, School Personnel, Visitor
     private boolean isAvailable;
+    private boolean active = true;
     private String assignedStudentId;
     private String assignedPersonnelId;
     private String assignedVisitorId;
@@ -20,6 +21,7 @@ public class ParkingSlot {
     /** Returns a detached view so callers cannot alter a stored slot directly. */
     public ParkingSlot copy() {
         ParkingSlot copy = new ParkingSlot(slotNumber, slotType, zoneType, isAvailable);
+        copy.setActive(active);
         copy.setAssignedStudentId(assignedStudentId);
         copy.setAssignedPersonnelId(assignedPersonnelId);
         copy.setAssignedVisitorId(assignedVisitorId);
@@ -53,6 +55,14 @@ public class ParkingSlot {
 
     public void updateAvailability(boolean available) {
         this.isAvailable = available;
+    }
+
+    public boolean isActive() {
+        return active;
+    }
+
+    public void setActive(boolean active) {
+        this.active = active;
     }
 
     public String getAssignedStudentId() {

@@ -7,6 +7,7 @@ import model.UserType;
 import model.Vehicle;
 import model.VehicleApplication;
 import service.ParkingService;
+import database.DatabaseException;
 
 import javax.swing.*;
 import javax.swing.table.DefaultTableCellRenderer;
@@ -16,7 +17,9 @@ import javax.swing.plaf.basic.BasicTabbedPaneUI;
 import java.awt.*;
 import java.awt.AlphaComposite;
 import java.awt.image.BufferedImage;
+import java.sql.SQLException;
 import java.time.LocalDate;
+import java.util.function.Supplier;
 
 public class DashboardPanel extends JPanel {
 
@@ -52,7 +55,8 @@ public class DashboardPanel extends JPanel {
         @Override public boolean isCellEditable(int row, int column) { return false; }
     };
     private final DefaultTableModel pendingStudentModel = new DefaultTableModel(new String[]{
-            "Full Name", "Account Type", "ID", "Course / Department", "Username", "Vehicle Type", "Plate Number", "Registration Date", "Registration Status"}, 0) {
+            "Full Name", "Username", "Account Type", "Student ID", "Registration Date",
+            "Account Status", "Vehicle Type", "Plate Number"}, 0) {
         @Override public boolean isCellEditable(int row, int column) { return false; }
     };
 
@@ -93,7 +97,7 @@ public class DashboardPanel extends JPanel {
     private String adminSlotZone = "Student";
     private final JTextField userSearchField = new JTextField(18);
     private final JComboBox<String> userTypeFilter = new JComboBox<>(new String[]{"Students", "School Personnel", "Visitors"});
-    private final JLabel pendingStudentHeading = new JLabel("Pending Student and Personnel Registrations");
+    private final JLabel pendingStudentHeading = new JLabel("Pending Account Registrations");
     private final Timer expiryReminderTimer = new Timer(60_000, e -> refreshExpiryReminderBanner());
     private final Timer visitorNoShowTimer;
     private VehicleManagementPanel vehicleManagementPanel;
@@ -104,7 +108,12 @@ public class DashboardPanel extends JPanel {
         this.service = service;
         this.onLogout = onLogout;
         this.visitorNoShowTimer = new Timer(1_000, e -> {
-            if (this.service.processVisitorNoShows() > 0) refreshAll();
+            try {
+                if (this.service.processVisitorNoShows() > 0) refreshAll();
+            } catch (DatabaseException ex) {
+                ((Timer) e.getSource()).stop();
+                showDatabaseError(ex);
+            }
         });
         this.sidebar = new NavigationSidebar(() -> {
             expiryReminderTimer.stop();
@@ -499,7 +508,7 @@ public class DashboardPanel extends JPanel {
                 showVisitorAssignmentDialog(selected);
                 return;
             }
-            showReservationActionResult(service.approveReservation(selected.getReservationId()),
+            showReservationActionResult(() -> service.approveReservation(selected.getReservationId()),
                     "Reservation approved.");
         });
 
@@ -509,21 +518,21 @@ public class DashboardPanel extends JPanel {
             String reason = JOptionPane.showInputDialog(this, "Enter the reason for rejection:",
                     "Reject Reservation", JOptionPane.QUESTION_MESSAGE);
             if (reason == null) return;
-            showReservationActionResult(service.rejectReservation(selected.getReservationId(), reason),
+            showReservationActionResult(() -> service.rejectReservation(selected.getReservationId(), reason),
                     "Reservation rejected.");
         });
 
         arrivedBtn.addActionListener(e -> {
             Reservation selected = selectedReservation(table);
             if (selected == null) return;
-            showReservationActionResult(service.markVisitorArrived(selected.getReservationId()),
+            showReservationActionResult(() -> service.markVisitorArrived(selected.getReservationId()),
                     "Visitor arrival recorded.");
         });
 
         departedBtn.addActionListener(e -> {
             Reservation selected = selectedReservation(table);
             if (selected == null) return;
-            showReservationActionResult(service.markVisitorDeparted(selected.getReservationId()),
+            showReservationActionResult(() -> service.markVisitorDeparted(selected.getReservationId()),
                     "Visitor departure recorded and the slot released.");
         });
 
@@ -560,12 +569,17 @@ public class DashboardPanel extends JPanel {
         return null;
     }
 
-    private void showReservationActionResult(String result, String successMessage) {
-        if ("OK".equals(result)) {
-            refreshAll();
-            JOptionPane.showMessageDialog(this, successMessage);
-        } else {
-            JOptionPane.showMessageDialog(this, result, "Reservation Action Failed", JOptionPane.WARNING_MESSAGE);
+    private void showReservationActionResult(Supplier<String> action, String successMessage) {
+        try {
+            String result = action.get();
+            if ("OK".equals(result)) {
+                refreshAll();
+                JOptionPane.showMessageDialog(this, successMessage);
+            } else {
+                JOptionPane.showMessageDialog(this, result, "Reservation Action Failed", JOptionPane.WARNING_MESSAGE);
+            }
+        } catch (DatabaseException ex) {
+            showDatabaseError(ex);
         }
     }
 
@@ -592,9 +606,9 @@ public class DashboardPanel extends JPanel {
         int choice = JOptionPane.showConfirmDialog(this, form, "Assign Visitor Reservation",
                 JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
         if (choice != JOptionPane.OK_OPTION) return;
-        String result = service.assignAndApproveVisitorReservation(reservation.getReservationId(),
-                String.valueOf(slotBox.getSelectedItem()), startTime.getText(), endTime.getText());
-        showReservationActionResult(result, "Visitor slot and time assigned; reservation approved.");
+        showReservationActionResult(() -> service.assignAndApproveVisitorReservation(reservation.getReservationId(),
+                String.valueOf(slotBox.getSelectedItem()), startTime.getText(), endTime.getText()),
+                "Visitor slot and time assigned; reservation approved.");
     }
 
     private JPanel buildVehiclesTab() {
@@ -633,8 +647,8 @@ public class DashboardPanel extends JPanel {
         styleRegisteredUsersTable(registeredUsersTable);
         JTable pendingTable = new JTable(pendingStudentModel);
         styleUserTable(pendingTable);
-        setColumnWidths(pendingTable, new int[]{150, 125, 125, 170, 125, 115, 130, 115, 135});
-        pendingTable.getColumnModel().getColumn(8).setCellRenderer(accountStatusRenderer());
+        setColumnWidths(pendingTable, new int[]{150, 125, 125, 125, 115, 135, 115, 130});
+        pendingTable.getColumnModel().getColumn(5).setCellRenderer(accountStatusRenderer());
 
         JPanel toolbar = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 4));
         toolbar.setOpaque(false);
@@ -650,6 +664,9 @@ public class DashboardPanel extends JPanel {
         JButton refresh = Theme.secondaryButton("Refresh Users");
         refresh.addActionListener(e -> refreshAll());
         toolbar.add(refresh);
+        JButton createPersonnel = Theme.primaryButton("Create School Personnel Account");
+        createPersonnel.addActionListener(e -> showCreatePersonnelDialog());
+        toolbar.add(createPersonnel);
         JButton viewDetails = Theme.secondaryButton("View Details");
         viewDetails.addActionListener(e -> showSelectedRegisteredUserDetails());
         toolbar.add(viewDetails);
@@ -755,19 +772,24 @@ public class DashboardPanel extends JPanel {
             JOptionPane.showMessageDialog(this, "Select a pending Student registration first.");
             return;
         }
-        String username = String.valueOf(pendingStudentModel.getValueAt(selectedRow, 4));
+        String username = String.valueOf(pendingStudentModel.getValueAt(selectedRow, 1));
         String result;
-        if (approve) {
-            result = service.approveInitialAccountRegistration(username);
-        } else {
-            String reason = JOptionPane.showInputDialog(this, "Enter the reason for rejecting this registration:",
-                    "Reject Registration", JOptionPane.QUESTION_MESSAGE);
-            if (reason == null) return;
-            if (reason.isBlank()) {
-                JOptionPane.showMessageDialog(this, "A rejection reason is required.", "Reason Required", JOptionPane.WARNING_MESSAGE);
-                return;
+        try {
+            if (approve) {
+                result = service.approveInitialAccountRegistration(username);
+            } else {
+                String reason = JOptionPane.showInputDialog(this, "Enter the reason for rejecting this registration:",
+                        "Reject Registration", JOptionPane.QUESTION_MESSAGE);
+                if (reason == null) return;
+                if (reason.isBlank()) {
+                    JOptionPane.showMessageDialog(this, "A rejection reason is required.", "Reason Required", JOptionPane.WARNING_MESSAGE);
+                    return;
+                }
+                result = service.rejectInitialAccountRegistration(username, reason);
             }
-            result = service.rejectInitialAccountRegistration(username, reason);
+        } catch (DatabaseException ex) {
+            showDatabaseError(ex);
+            return;
         }
         if ("OK".equals(result)) {
             refreshAll();
@@ -779,7 +801,101 @@ public class DashboardPanel extends JPanel {
         }
     }
 
+    private void showCreatePersonnelDialog() {
+        JTextField fullName = new JTextField();
+        JTextField personnelId = new JTextField();
+        JTextField department = new JTextField();
+        JTextField username = new JTextField();
+        JPasswordField password = new JPasswordField();
+        JPasswordField confirmation = new JPasswordField();
+        JPanel fields = new JPanel(new GridLayout(0, 2, 10, 8));
+        fields.add(new JLabel("Full Name")); fields.add(fullName);
+        fields.add(new JLabel("Personnel/Employee ID")); fields.add(personnelId);
+        fields.add(new JLabel("Department")); fields.add(department);
+        fields.add(new JLabel("Username")); fields.add(username);
+        fields.add(new JLabel("Password")); fields.add(password);
+        fields.add(new JLabel("Confirm Password")); fields.add(confirmation);
+        int choice = JOptionPane.showConfirmDialog(this, fields, "Create School Personnel Account",
+                JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
+        if (choice != JOptionPane.OK_OPTION) return;
+        String passwordText = new String(password.getPassword());
+        String confirmationText = new String(confirmation.getPassword());
+        if (!passwordText.equals(confirmationText)) {
+            JOptionPane.showMessageDialog(this, "Passwords do not match.",
+                    "Personnel Account", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        try {
+            String result = service.createPersonnelAccount(fullName.getText(), personnelId.getText(),
+                    department.getText(), username.getText(), passwordText);
+            if (!"OK".equals(result)) {
+                JOptionPane.showMessageDialog(this, result, "Personnel Account", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+            refreshAll();
+            JOptionPane.showMessageDialog(this, "School Personnel account created successfully.",
+                    "Personnel Account", JOptionPane.INFORMATION_MESSAGE);
+        } catch (DatabaseException ex) {
+            showDatabaseError(ex);
+        }
+    }
+
+    private void showDatabaseError(DatabaseException exception) {
+        StringBuilder details = new StringBuilder(exception.getMessage());
+        Throwable cause = exception.getCause();
+        while (cause != null) {
+            details.append("\n\n").append(cause.getClass().getSimpleName());
+            if (cause.getMessage() != null && !cause.getMessage().isBlank()) {
+                details.append(": ").append(cause.getMessage());
+            }
+            if (cause instanceof SQLException sqlException) {
+                details.append("\nSQLState: ").append(sqlException.getSQLState())
+                        .append(" | Vendor code: ").append(sqlException.getErrorCode());
+            }
+            cause = cause.getCause();
+        }
+        StringBuilder trace = new StringBuilder("Database operation failed:\n");
+        appendSanitizedExceptionTrace(trace, exception, "");
+        System.err.print(trace);
+        JOptionPane.showMessageDialog(this, details.toString(),
+                "Database Error", JOptionPane.ERROR_MESSAGE);
+    }
+
+    private void appendSanitizedExceptionTrace(StringBuilder trace, Throwable failure, String indent) {
+        trace.append(indent).append(failure.getClass().getName());
+        if (failure instanceof SQLException sqlException) {
+            trace.append(" [SQLState=").append(sqlException.getSQLState())
+                    .append(", vendorCode=").append(sqlException.getErrorCode()).append(']');
+        }
+        trace.append('\n');
+        for (StackTraceElement element : failure.getStackTrace()) {
+            trace.append(indent).append("\tat ").append(element).append('\n');
+        }
+        for (Throwable suppressed : failure.getSuppressed()) {
+            trace.append(indent).append("Suppressed: ");
+            appendSanitizedExceptionTrace(trace, suppressed, indent + "\t");
+        }
+        if (failure instanceof SQLException sqlException
+                && sqlException.getNextException() != null
+                && sqlException.getNextException() != failure.getCause()) {
+            trace.append(indent).append("Next SQL exception: ");
+            appendSanitizedExceptionTrace(trace, sqlException.getNextException(), indent);
+        }
+        if (failure.getCause() != null) {
+            trace.append(indent).append("Caused by: ");
+            appendSanitizedExceptionTrace(trace, failure.getCause(), indent);
+        }
+    }
+
     private void refreshRegisteredUsers(boolean isAdmin) {
+        try {
+            refreshRegisteredUsersFromService(isAdmin);
+        } catch (DatabaseException ex) {
+            showDatabaseError(ex);
+        }
+    }
+
+    private void refreshRegisteredUsersFromService(boolean isAdmin) {
         if (!isAdmin) return;
         java.util.List<ParkingService.UserAccount> accounts = service.getAccounts();
         java.util.List<Vehicle> vehicles = service.getVehicles();
@@ -829,11 +945,14 @@ public class DashboardPanel extends JPanel {
                 if (candidate.getUserId().equals(application.getOwnerId())) { account = candidate; break; }
             }
             if (account == null) continue;
-            pendingStudentModel.addRow(new Object[]{application.getApplicantName(), account.getUserType().getLabel(),
-                    application.getIdentificationNumber(), application.getProgramOrDepartment(), account.getName(),
-                    application.getVehicleType(), application.getPlateNumber(), application.getSubmittedAt().toLocalDate(), account.getRegistrationStatus()});
+            String studentId = account.getUserType() == UserType.STUDENT ? account.getStudentId() : "";
+            String registrationDate = account.getRegisteredAt() == null ? "—"
+                    : account.getRegisteredAt().toLocalDate().toString();
+            pendingStudentModel.addRow(new Object[]{application.getApplicantName(), account.getName(),
+                    account.getUserType().getLabel(), studentId, registrationDate,
+                    account.getRegistrationStatus(), application.getVehicleType(), application.getPlateNumber()});
         }
-        pendingStudentHeading.setText("Pending Student and Personnel Registrations (" + pendingStudentModel.getRowCount() + ")");
+        pendingStudentHeading.setText("Pending Account Registrations (" + pendingStudentModel.getRowCount() + ")");
     }
 
     private String displayFullName(ParkingService.UserAccount account) {
@@ -1072,9 +1191,9 @@ public class DashboardPanel extends JPanel {
         int choice = JOptionPane.showConfirmDialog(this, form, "Visitor Reservation Request",
                 JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
         if (choice != JOptionPane.OK_OPTION) return;
-        String result = service.submitVisitorReservation(fullName.getText(), plateNumber.getText(),
-                String.valueOf(vehicleType.getSelectedItem()), purpose.getText(), reservationDate.getText());
-        showReservationActionResult(result, "Your request is PENDING Administrator review.");
+        showReservationActionResult(() -> service.submitVisitorReservation(fullName.getText(), plateNumber.getText(),
+                String.valueOf(vehicleType.getSelectedItem()), purpose.getText(), reservationDate.getText()),
+                "Your request is PENDING Administrator review.");
     }
 
     private void handleReleaseSlot() {
@@ -1121,15 +1240,19 @@ public class DashboardPanel extends JPanel {
 
         int choice = JOptionPane.showConfirmDialog(this, form, "Add Parking Slot", JOptionPane.OK_CANCEL_OPTION);
         if (choice == JOptionPane.OK_OPTION) {
-            String result = service.addSlot(
-                    numField.getText(),
-                    (String) typeBox.getSelectedItem(),
-                    (String) zoneBox.getSelectedItem()
-            );
-            if ("OK".equals(result)) {
-                refreshAll();
-            } else {
-                JOptionPane.showMessageDialog(this, result, "Error", JOptionPane.WARNING_MESSAGE);
+            try {
+                String result = service.addSlot(
+                        numField.getText(),
+                        (String) typeBox.getSelectedItem(),
+                        (String) zoneBox.getSelectedItem()
+                );
+                if ("OK".equals(result)) {
+                    refreshAll();
+                } else {
+                    JOptionPane.showMessageDialog(this, result, "Error", JOptionPane.WARNING_MESSAGE);
+                }
+            } catch (DatabaseException ex) {
+                showDatabaseError(ex);
             }
         }
     }
@@ -1145,20 +1268,36 @@ public class DashboardPanel extends JPanel {
         form.add(new JLabel("Slot type:")); form.add(typeField);
         form.add(new JLabel("Zone:")); form.add(zoneBox);
         if (JOptionPane.showConfirmDialog(this, form, "Edit " + selected.getSlotNumber(), JOptionPane.OK_CANCEL_OPTION) != JOptionPane.OK_OPTION) return;
-        String result = service.updateSlot(slotNumber, typeField.getText(), (String) zoneBox.getSelectedItem());
-        if ("OK".equals(result)) refreshAll(); else JOptionPane.showMessageDialog(this, result, "Update Failed", JOptionPane.WARNING_MESSAGE);
+        try {
+            String result = service.updateSlot(slotNumber, typeField.getText(), (String) zoneBox.getSelectedItem());
+            if ("OK".equals(result)) refreshAll(); else JOptionPane.showMessageDialog(this, result, "Update Failed", JOptionPane.WARNING_MESSAGE);
+        } catch (DatabaseException ex) {
+            showDatabaseError(ex);
+        }
     }
 
     private void handleDeleteSlot() {
         String slotNumber = slotInput.getText().trim();
         if (slotNumber.isEmpty()) { JOptionPane.showMessageDialog(this, "Select a slot row first."); return; }
         if (JOptionPane.showConfirmDialog(this, "Delete slot " + slotNumber + "?", "Confirm Delete", JOptionPane.YES_NO_OPTION) != JOptionPane.YES_OPTION) return;
-        String result = service.deleteSlot(slotNumber);
-        if ("OK".equals(result)) { slotInput.setText(""); refreshAll(); }
-        else JOptionPane.showMessageDialog(this, result, "Delete Failed", JOptionPane.WARNING_MESSAGE);
+        try {
+            String result = service.deleteSlot(slotNumber);
+            if ("OK".equals(result)) { slotInput.setText(""); refreshAll(); }
+            else JOptionPane.showMessageDialog(this, result, "Delete Failed", JOptionPane.WARNING_MESSAGE);
+        } catch (DatabaseException ex) {
+            showDatabaseError(ex);
+        }
     }
 
     public void refreshAll() {
+        try {
+            refreshDashboardFromService();
+        } catch (DatabaseException ex) {
+            showDatabaseError(ex);
+        }
+    }
+
+    private void refreshDashboardFromService() {
         ParkingService.UserAccount user = service.getCurrentUser();
         UserType role = user != null ? user.getUserType() : null;
         boolean isAdmin = role == UserType.PARKING_ADMINISTRATOR;
@@ -1304,7 +1443,7 @@ public class DashboardPanel extends JPanel {
         for (ParkingRecord rec : service.getRecords()) {
             recordModel.addRow(new Object[]{
                     rec.getRecordId(),
-                    rec.getVehicleId(),
+                    rec.getPlateNumberSnapshot() != null ? rec.getPlateNumberSnapshot() : rec.getVehicleId(),
                     rec.getSlotNumber(),
                     rec.getVisitorId() != null ? rec.getVisitorId() : "-",
                     rec.getFormattedEntryTime(),

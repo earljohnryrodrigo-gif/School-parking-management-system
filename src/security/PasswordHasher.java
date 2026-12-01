@@ -28,17 +28,15 @@ public final class PasswordHasher {
     public static boolean matches(String candidate, String storedHash) {
         if (candidate == null || storedHash == null) return false;
         String[] parts = storedHash.split("\\$", -1);
-        if (parts.length != 4 || !PREFIX.equals(parts[0])) {
-            // Allows callers holding legacy in-memory credentials to authenticate during transition.
-            return MessageDigest.isEqual(candidate.getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                    storedHash.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        }
+        if (parts.length != 4 || !PREFIX.equals(parts[0])
+                || !Integer.toString(ITERATIONS).equals(parts[1])) return false;
         try {
-            int iterations = Integer.parseInt(parts[1]);
-            if (iterations < 1) return false;
             byte[] salt = Base64.getDecoder().decode(parts[2]);
             byte[] expected = Base64.getDecoder().decode(parts[3]);
-            byte[] actual = derive(candidate.toCharArray(), salt, iterations);
+            if (salt.length != SALT_BYTES || expected.length != HASH_BITS / 8
+                    || !Base64.getEncoder().encodeToString(salt).equals(parts[2])
+                    || !Base64.getEncoder().encodeToString(expected).equals(parts[3])) return false;
+            byte[] actual = derive(candidate.toCharArray(), salt, ITERATIONS);
             return MessageDigest.isEqual(expected, actual);
         } catch (IllegalArgumentException ex) {
             return false;

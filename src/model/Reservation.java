@@ -68,6 +68,18 @@ public class Reservation {
         this.rejectionReason = rejectionReason == null ? "" : rejectionReason;
     }
 
+    public static Reservation fromDatabase(
+            String reservationId, String requesterId, String requesterName, UserType requesterRole,
+            String slotNumber, String startDateTime, String endDateTime, String status,
+            String vehicleId, String plateNumber, String vehicleType, String visitPurpose,
+            LocalDate requestedDate, LocalDateTime arrivedAt, LocalDateTime departedAt,
+            LocalDateTime noShowAt, String rejectionReason) {
+        return new Reservation(reservationId, requesterId, requesterName, requesterRole,
+                slotNumber, startDateTime, endDateTime, status, vehicleId, plateNumber,
+                vehicleType, visitPurpose, requestedDate, arrivedAt, departedAt,
+                noShowAt, rejectionReason);
+    }
+
     /** Returns a detached view so callers cannot change stored reservation state. */
     public Reservation copy() {
         return new Reservation(reservationId, requesterId, requesterName, requesterRole,
