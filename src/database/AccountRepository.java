@@ -29,8 +29,7 @@ import java.util.UUID;
 
 /** Database operations for account and initial-registration workflows. */
 public final class AccountRepository {
-    private static final DateTimeFormatter RESERVATION_FORMAT =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+    private static final DateTimeFormatter RESERVATION_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
     private final ParkingStateConnectionProvider parkingStateConnectionProvider;
 
     public AccountRepository() {
@@ -38,14 +37,15 @@ public final class AccountRepository {
     }
 
     AccountRepository(ParkingStateConnectionProvider connectionProvider) {
-        if (connectionProvider == null) throw new IllegalArgumentException("Connection provider is required.");
+        if (connectionProvider == null)
+            throw new IllegalArgumentException("Connection provider is required.");
         this.parkingStateConnectionProvider = connectionProvider;
     }
 
     public AccountRecord findAccountByUsername(String username) throws SQLException {
         String sql = accountSelect() + " WHERE ua.username = ?";
         try (Connection connection = DatabaseConnection.getConnection();
-             PreparedStatement statement = connection.prepareStatement(sql)) {
+                PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, username);
             try (ResultSet results = statement.executeQuery()) {
                 return results.next() ? mapAccount(results) : null;
@@ -57,9 +57,10 @@ public final class AccountRepository {
         String sql = accountSelect() + " ORDER BY ua.registered_at, ua.username";
         List<AccountRecord> accounts = new ArrayList<>();
         try (Connection connection = DatabaseConnection.getConnection();
-             PreparedStatement statement = connection.prepareStatement(sql);
-             ResultSet results = statement.executeQuery()) {
-            while (results.next()) accounts.add(mapAccount(results));
+                PreparedStatement statement = connection.prepareStatement(sql);
+                ResultSet results = statement.executeQuery()) {
+            while (results.next())
+                accounts.add(mapAccount(results));
         }
         return accounts;
     }
@@ -83,16 +84,16 @@ public final class AccountRepository {
     public boolean administratorExists() throws SQLException {
         String sql = "SELECT 1 FROM user_accounts WHERE user_role = 'PARKING_ADMINISTRATOR' LIMIT 1";
         try (Connection connection = DatabaseConnection.getConnection();
-             PreparedStatement statement = connection.prepareStatement(sql);
-             ResultSet results = statement.executeQuery()) {
+                PreparedStatement statement = connection.prepareStatement(sql);
+                ResultSet results = statement.executeQuery()) {
             return results.next();
         }
     }
 
     public void createStudentRegistration(String userId, String username, String passwordHash,
-                                         String fullName, String studentNumber, String courseYear,
-                                         String vehicleId, String vehicleType, String plateNumber,
-                                         String applicationId) throws SQLException {
+            String fullName, String studentNumber, String courseYear,
+            String vehicleId, String vehicleType, String plateNumber,
+            String applicationId) throws SQLException {
         inTransaction(connection -> {
             insertAccount(connection, userId, username, passwordHash, "STUDENT", fullName,
                     "Student ID: " + studentNumber + " | Course & Year: " + courseYear, "PENDING");
@@ -111,7 +112,7 @@ public final class AccountRepository {
     }
 
     public void createVisitorRegistration(String userId, String username, String passwordHash,
-                                          String fullName, String contactInformation) throws SQLException {
+            String fullName, String contactInformation) throws SQLException {
         inTransaction(connection -> insertAccount(connection, userId, username, passwordHash,
                 "VISITOR", fullName, contactInformation, "APPROVED"));
     }
@@ -124,7 +125,7 @@ public final class AccountRepository {
                 + "AND reservation_status IN ('PENDING', 'APPROVED', 'ARRIVED') "
                 + "ORDER BY requested_date, reservation_id LIMIT 1";
         try (Connection connection = DatabaseConnection.getConnection();
-             PreparedStatement statement = connection.prepareStatement(sql)) {
+                PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, requesterId);
             try (ResultSet results = statement.executeQuery()) {
                 return results.next() ? mapReservation(results) : null;
@@ -133,13 +134,14 @@ public final class AccountRepository {
     }
 
     public boolean createVisitorReservationIfNoneActive(String reservationId, String requesterId,
-                                                        String requesterName, String plateNumber,
-                                                        String vehicleType, String purpose,
-                                                        LocalDate requestedDate) throws SQLException {
-        boolean[] created = {false};
+            String requesterName, String plateNumber,
+            String vehicleType, String purpose,
+            LocalDate requestedDate) throws SQLException {
+        boolean[] created = { false };
         inTransaction(connection -> {
             lockVisitorAccount(connection, requesterId);
-            if (hasActiveVisitorReservation(connection, requesterId)) return;
+            if (hasActiveVisitorReservation(connection, requesterId))
+                return;
 
             try (PreparedStatement statement = connection.prepareStatement(
                     "INSERT INTO reservations (reservation_id, requester_id, requester_role, requester_name, "
@@ -162,8 +164,9 @@ public final class AccountRepository {
     public boolean updateVisitorReservation(Reservation reservation, String expectedStatus) throws SQLException {
         validateVisitorReservation(reservation);
         String expectedSlotNumber = "PENDING".equals(databaseReservationStatus(expectedStatus))
-                ? null : reservation.getSlotNumber();
-        boolean[] updated = {false};
+                ? null
+                : reservation.getSlotNumber();
+        boolean[] updated = { false };
         inTransaction(connection -> {
             lockVisitorAccount(connection, reservation.getRequesterId());
             updated[0] = updateVisitorReservation(connection, reservation, expectedStatus,
@@ -178,10 +181,11 @@ public final class AccountRepository {
                 || !slot.getSlotNumber().equals(reservation.getSlotNumber())) {
             throw new IllegalArgumentException("The assigned Visitor slot must match the reservation.");
         }
-        boolean[] updated = {false};
+        boolean[] updated = { false };
         inTransaction(connection -> {
             lockVisitorAccount(connection, reservation.getRequesterId());
-            if (!requireVisitorReservationStatus(connection, reservation, "PENDING")) return;
+            if (!requireVisitorReservationStatus(connection, reservation, "PENDING"))
+                return;
             ensureVisitorSlotExists(connection, slot);
             ensureNoActiveParkingRecord(connection, slot.getSlotNumber());
             ensureNoActiveReservation(connection, slot.getSlotNumber(), reservation.getReservationId());
@@ -204,7 +208,8 @@ public final class AccountRepository {
             statement.setString(3, slot.getZoneType());
             statement.executeUpdate();
         } catch (SQLException ex) {
-            if (ex.getErrorCode() != 1062) throw ex;
+            if (ex.getErrorCode() != 1062)
+                throw ex;
         }
 
         try (PreparedStatement statement = connection.prepareStatement(
@@ -215,14 +220,15 @@ public final class AccountRepository {
                         || !slot.getSlotType().equalsIgnoreCase(result.getString("slot_type"))
                         || !"Visitor".equalsIgnoreCase(result.getString("zone_type"))
                         || !result.getBoolean("is_active")) {
-                    throw new SQLException("The assigned Visitor slot is missing, inactive, or has conflicting database details.");
+                    throw new SQLException(
+                            "The assigned Visitor slot is missing, inactive, or has conflicting database details.");
                 }
             }
         }
     }
 
     private boolean updateVisitorReservation(Connection connection, Reservation reservation,
-                                             String expectedStatus, String expectedSlotNumber)
+            String expectedStatus, String expectedSlotNumber)
             throws SQLException {
         String expectedDatabaseStatus = databaseReservationStatus(expectedStatus);
         String nextDatabaseStatus = databaseReservationStatus(reservation.getStatus());
@@ -230,7 +236,8 @@ public final class AccountRepository {
             throw new IllegalArgumentException("The Visitor reservation status transition is not allowed.");
         }
         String slotCondition = expectedSlotNumber == null
-                ? "AND slot_number IS NULL " : "AND slot_number = ? ";
+                ? "AND slot_number IS NULL "
+                : "AND slot_number = ? ";
         try (PreparedStatement statement = connection.prepareStatement(
                 "UPDATE reservations SET reservation_status = ?, slot_number = ?, start_at = ?, end_at = ?, "
                         + "rejection_reason = ?, arrived_at = ?, departed_at = ?, no_show_at = ? "
@@ -247,7 +254,8 @@ public final class AccountRepository {
             statement.setString(9, reservation.getReservationId());
             statement.setString(10, reservation.getRequesterId());
             statement.setString(11, expectedDatabaseStatus);
-            if (expectedSlotNumber != null) statement.setString(12, expectedSlotNumber);
+            if (expectedSlotNumber != null)
+                statement.setString(12, expectedSlotNumber);
             return statement.executeUpdate() == 1;
         }
     }
@@ -337,7 +345,7 @@ public final class AccountRepository {
     }
 
     public void releasePersonnelReservation(String recordId, String slotNumber, String requesterId,
-                                            LocalDateTime exitTime, List<Reservation> endedReservations)
+            LocalDateTime exitTime, List<Reservation> endedReservations)
             throws SQLException {
         if (slotNumber == null || requesterId == null || exitTime == null || endedReservations == null) {
             throw new IllegalArgumentException("A slot, requester, exit time, and reservation list are required.");
@@ -363,7 +371,7 @@ public final class AccountRepository {
                 if (!requesterId.equals(reservation.getRequesterId())
                         || !slotNumber.equalsIgnoreCase(reservation.getSlotNumber())
                         || !("Completed".equalsIgnoreCase(reservation.getStatus())
-                        || "Cancelled".equalsIgnoreCase(reservation.getStatus()))) {
+                                || "Cancelled".equalsIgnoreCase(reservation.getStatus()))) {
                     throw new IllegalArgumentException("The released reservation does not match the Personnel slot.");
                 }
                 try (PreparedStatement statement = connection.prepareStatement(
@@ -397,7 +405,8 @@ public final class AccountRepository {
                         + "AND user_role = 'SCHOOL_PERSONNEL' FOR UPDATE")) {
             statement.setString(1, requesterId);
             try (ResultSet results = statement.executeQuery()) {
-                if (!results.next()) throw new SQLException("School Personnel account was not found.");
+                if (!results.next())
+                    throw new SQLException("School Personnel account was not found.");
             }
         }
     }
@@ -416,7 +425,7 @@ public final class AccountRepository {
     }
 
     private void requirePersonnelReservationStatus(Connection connection, Reservation reservation,
-                                                   String expectedStatus) throws SQLException {
+            String expectedStatus) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 "SELECT reservation_status, slot_number FROM reservations WHERE reservation_id = ? "
                         + "AND requester_id = ? AND requester_role = 'SCHOOL_PERSONNEL' FOR UPDATE")) {
@@ -432,7 +441,7 @@ public final class AccountRepository {
     }
 
     private void ensureNoActivePersonnelReservation(Connection connection, String requesterId,
-                                                    String exceptReservationId) throws SQLException {
+            String exceptReservationId) throws SQLException {
         String sql = "SELECT reservation_id FROM reservations WHERE requester_id = ? "
                 + "AND requester_role = 'SCHOOL_PERSONNEL' "
                 + "AND reservation_status IN ('PENDING', 'APPROVED', 'ARRIVED') "
@@ -442,7 +451,8 @@ public final class AccountRepository {
                 + " LIMIT 1 FOR UPDATE";
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, requesterId);
-            if (exceptReservationId != null) statement.setString(2, exceptReservationId);
+            if (exceptReservationId != null)
+                statement.setString(2, exceptReservationId);
             try (ResultSet results = statement.executeQuery()) {
                 if (results.next()) {
                     throw new SQLException("School Personnel can hold only one active reservation at a time.");
@@ -452,7 +462,7 @@ public final class AccountRepository {
     }
 
     private void ensureNoPersonnelReservationConflict(Connection connection, Reservation reservation,
-                                                      String exceptReservationId, boolean approvedOnly)
+            String exceptReservationId, boolean approvedOnly)
             throws SQLException {
         String statuses = approvedOnly
                 ? "reservation_status IN ('APPROVED', 'ARRIVED')"
@@ -469,17 +479,19 @@ public final class AccountRepository {
             statement.setTimestamp(1, Timestamp.valueOf(end));
             statement.setTimestamp(2, Timestamp.valueOf(start));
             int parameter = 3;
-            if (exceptReservationId != null) statement.setString(parameter++, exceptReservationId);
+            if (exceptReservationId != null)
+                statement.setString(parameter++, exceptReservationId);
             statement.setString(parameter++, reservation.getRequesterId());
             statement.setString(parameter, reservation.getSlotNumber());
             try (ResultSet results = statement.executeQuery()) {
-                if (results.next()) throw new SQLException("A conflicting Personnel reservation already exists.");
+                if (results.next())
+                    throw new SQLException("A conflicting Personnel reservation already exists.");
             }
         }
     }
 
     public void createPersonnelAccount(String userId, String username, String passwordHash,
-                                       String fullName, String personnelNumber, String department)
+            String fullName, String personnelNumber, String department)
             throws SQLException {
         inTransaction(connection -> {
             insertAccount(connection, userId, username, passwordHash, "SCHOOL_PERSONNEL", fullName,
@@ -517,20 +529,20 @@ public final class AccountRepository {
         String sql = "SELECT COUNT(*) FROM user_accounts WHERE user_role IN ('STUDENT', 'SCHOOL_PERSONNEL') "
                 + "AND registration_status = 'PENDING'";
         try (Connection connection = DatabaseConnection.getConnection();
-             PreparedStatement statement = connection.prepareStatement(sql);
-             ResultSet results = statement.executeQuery()) {
+                PreparedStatement statement = connection.prepareStatement(sql);
+                ResultSet results = statement.executeQuery()) {
             results.next();
             return results.getInt(1);
         }
     }
 
     public String approveInitialRegistration(String username, String administratorId,
-                                              LocalDate approvalDate) throws SQLException {
+            LocalDate approvalDate) throws SQLException {
         return reviewInitialRegistration(username, administratorId, approvalDate, true, "");
     }
 
     public String rejectInitialRegistration(String username, String administratorId,
-                                            String reason) throws SQLException {
+            String reason) throws SQLException {
         return reviewInitialRegistration(username, administratorId, LocalDate.now(), false, reason);
     }
 
@@ -540,10 +552,11 @@ public final class AccountRepository {
                 + "FROM vehicles WHERE owner_id = ? ORDER BY vehicle_id";
         List<Vehicle> vehicles = new ArrayList<>();
         try (Connection connection = DatabaseConnection.getConnection();
-             PreparedStatement statement = connection.prepareStatement(sql)) {
+                PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, ownerId);
             try (ResultSet results = statement.executeQuery()) {
-                while (results.next()) vehicles.add(mapVehicle(results));
+                while (results.next())
+                    vehicles.add(mapVehicle(results));
             }
         }
         return vehicles;
@@ -555,9 +568,10 @@ public final class AccountRepository {
                 + "FROM vehicles ORDER BY vehicle_id";
         List<Vehicle> vehicles = new ArrayList<>();
         try (Connection connection = DatabaseConnection.getConnection();
-             PreparedStatement statement = connection.prepareStatement(sql);
-             ResultSet results = statement.executeQuery()) {
-            while (results.next()) vehicles.add(mapVehicle(results));
+                PreparedStatement statement = connection.prepareStatement(sql);
+                ResultSet results = statement.executeQuery()) {
+            while (results.next())
+                vehicles.add(mapVehicle(results));
         }
         return vehicles;
     }
@@ -571,12 +585,12 @@ public final class AccountRepository {
     }
 
     public String createVehicleRegistration(String vehicleId, String applicationId, String ownerId,
-                                            boolean resubmission,
-                                            String category, String applicantName,
-                                            String identificationNumber, String programOrDepartment,
-                                            String vehicleType, String plateNumber, int expectedFee)
+            boolean resubmission,
+            String category, String applicantName,
+            String identificationNumber, String programOrDepartment,
+            String vehicleType, String plateNumber, int expectedFee)
             throws SQLException {
-        String[] result = {"OK"};
+        String[] result = { "OK" };
         try {
             inTransaction(connection -> {
                 if (!lockApprovedVehicleOwner(connection, ownerId)) {
@@ -665,17 +679,18 @@ public final class AccountRepository {
                         fee, applicantName, identificationNumber, programOrDepartment, vehicleType, plateNumber);
             });
         } catch (SQLException ex) {
-            if (ex.getErrorCode() == 1062) return "DUPLICATE_PLATE";
+            if (ex.getErrorCode() == 1062)
+                return "DUPLICATE_PLATE";
             throw ex;
         }
         return result[0];
     }
 
     public String createVehicleRenewal(String applicationId, String vehicleId, String ownerId,
-                                       String applicantName, String identificationNumber,
-                                       String programOrDepartment, String vehicleType,
-                                       String plateNumber, int expectedFee) throws SQLException {
-        String[] result = {"OK"};
+            String applicantName, String identificationNumber,
+            String programOrDepartment, String vehicleType,
+            String plateNumber, int expectedFee) throws SQLException {
+        String[] result = { "OK" };
         try {
             inTransaction(connection -> {
                 if (!lockApprovedVehicleOwner(connection, ownerId)) {
@@ -719,15 +734,16 @@ public final class AccountRepository {
                         fee, applicantName, identificationNumber, programOrDepartment, vehicleType, plateNumber);
             });
         } catch (SQLException ex) {
-            if (ex.getErrorCode() == 1062) return "DUPLICATE_PLATE";
+            if (ex.getErrorCode() == 1062)
+                return "DUPLICATE_PLATE";
             throw ex;
         }
         return result[0];
     }
 
     public String submitVehiclePayment(String applicationId, String ownerId, String paymentMethod,
-                                       String referenceNumber, byte[] receiptImage) throws SQLException {
-        String[] result = {"OK"};
+            String referenceNumber, byte[] receiptImage) throws SQLException {
+        String[] result = { "OK" };
         inTransaction(connection -> {
             String vehicleId;
             String applicationStatus;
@@ -784,7 +800,8 @@ public final class AccountRepository {
                             + "WHERE application_id = ? ORDER BY payment_id DESC LIMIT 1 FOR UPDATE")) {
                 payment.setString(1, applicationId);
                 try (ResultSet rows = payment.executeQuery()) {
-                    if (rows.next()) latestPaymentStatus = rows.getString("payment_status");
+                    if (rows.next())
+                        latestPaymentStatus = rows.getString("payment_status");
                 }
             }
             if (latestPaymentStatus != null && !"REJECTED".equalsIgnoreCase(latestPaymentStatus)) {
@@ -811,8 +828,8 @@ public final class AccountRepository {
     }
 
     public String reviewVehiclePayment(String applicationId, String administratorId,
-                                       boolean approve, String reason) throws SQLException {
-        String[] result = {"OK"};
+            boolean approve, String reason) throws SQLException {
+        String[] result = { "OK" };
         inTransaction(connection -> {
             String vehicleId;
             String applicationStatus;
@@ -891,9 +908,9 @@ public final class AccountRepository {
     }
 
     public String reviewVehicleApplication(String applicationId, String administratorId,
-                                           boolean approve, String reason, LocalDate reviewDate)
+            boolean approve, String reason, LocalDate reviewDate)
             throws SQLException {
-        String[] result = {"OK"};
+        String[] result = { "OK" };
         try {
             inTransaction(connection -> {
                 String vehicleId;
@@ -985,7 +1002,8 @@ public final class AccountRepository {
                             "SELECT plate_number, vehicle_type FROM vehicle_applications WHERE application_id = ?")) {
                         application.setString(1, applicationId);
                         try (ResultSet rows = application.executeQuery()) {
-                            if (!rows.next()) throw new SQLException("Reviewed vehicle application disappeared.");
+                            if (!rows.next())
+                                throw new SQLException("Reviewed vehicle application disappeared.");
                             try (PreparedStatement vehicle = connection.prepareStatement(
                                     "UPDATE vehicles SET plate_number = ?, vehicle_type = ?, "
                                             + "registration_status = 'APPROVED', approval_date = ?, expiration_date = ?, "
@@ -1025,15 +1043,16 @@ public final class AccountRepository {
                 }
             });
         } catch (SQLException ex) {
-            if (ex.getErrorCode() == 1062) return "DUPLICATE_PLATE";
+            if (ex.getErrorCode() == 1062)
+                return "DUPLICATE_PLATE";
             throw ex;
         }
         return result[0];
     }
 
     public String updateVehicle(String vehicleId, String plateNumber, String vehicleType,
-                                LocalDate expirationDate) throws SQLException {
-        String[] result = {"OK"};
+            LocalDate expirationDate) throws SQLException {
+        String[] result = { "OK" };
         try {
             inTransaction(connection -> {
                 LocalDate storedExpiration;
@@ -1074,14 +1093,15 @@ public final class AccountRepository {
                 }
             });
         } catch (SQLException ex) {
-            if (ex.getErrorCode() == 1062) return "DUPLICATE_PLATE";
+            if (ex.getErrorCode() == 1062)
+                return "DUPLICATE_PLATE";
             throw ex;
         }
         return result[0];
     }
 
     public String deleteVehicle(String vehicleId) throws SQLException {
-        String[] result = {"OK"};
+        String[] result = { "OK" };
         inTransaction(connection -> {
             try (PreparedStatement vehicle = connection.prepareStatement(
                     "SELECT vehicle_id FROM vehicles WHERE vehicle_id = ? FOR UPDATE")) {
@@ -1113,8 +1133,8 @@ public final class AccountRepository {
                 + "WHERE p2.application_id = va.application_id) "
                 + "WHERE va.application_status = 'PENDING' AND pay.payment_status = 'PENDING_VERIFICATION'";
         try (Connection connection = DatabaseConnection.getConnection();
-             PreparedStatement statement = connection.prepareStatement(sql);
-             ResultSet results = statement.executeQuery()) {
+                PreparedStatement statement = connection.prepareStatement(sql);
+                ResultSet results = statement.executeQuery()) {
             results.next();
             return results.getInt(1);
         }
@@ -1130,7 +1150,7 @@ public final class AccountRepository {
 
     public String createManualVehicleReminder(VehicleReminder reminder, String administratorId)
             throws SQLException {
-        String[] result = {"OK"};
+        String[] result = { "OK" };
         inTransaction(connection -> {
             LocalDate expirationDate = lockReminderVehicle(connection, reminder.getVehicleId(),
                     reminder.getOwnerId(), reminder.getPlateNumber());
@@ -1164,13 +1184,15 @@ public final class AccountRepository {
     }
 
     public boolean createAutomaticVehicleReminder(VehicleReminder reminder) throws SQLException {
-        boolean[] created = {false};
+        boolean[] created = { false };
         inTransaction(connection -> {
             LocalDate expirationDate = lockReminderVehicle(connection, reminder.getVehicleId(),
                     reminder.getOwnerId(), reminder.getPlateNumber());
-            if (expirationDate == null) return;
+            if (expirationDate == null)
+                return;
             long days = java.time.temporal.ChronoUnit.DAYS.between(LocalDate.now(), expirationDate);
-            if (days < 0 || days > 7) return;
+            if (days < 0 || days > 7)
+                return;
             try (PreparedStatement existing = connection.prepareStatement(
                     "SELECT vr.reminder_id FROM vehicle_reminders vr WHERE vr.vehicle_id = ? "
                             + "AND NOT EXISTS (SELECT 1 FROM vehicle_applications va "
@@ -1178,7 +1200,8 @@ public final class AccountRepository {
                             + "AND va.reviewed_at >= vr.created_at) LIMIT 1 FOR UPDATE")) {
                 existing.setString(1, reminder.getVehicleId());
                 try (ResultSet rows = existing.executeQuery()) {
-                    if (rows.next()) return;
+                    if (rows.next())
+                        return;
                 }
             }
             insertVehicleReminder(connection, reminder, null);
@@ -1194,10 +1217,11 @@ public final class AccountRepository {
                 + "FROM reservations WHERE requester_id = ? ORDER BY requested_date, reservation_id";
         List<Reservation> reservations = new ArrayList<>();
         try (Connection connection = DatabaseConnection.getConnection();
-             PreparedStatement statement = connection.prepareStatement(sql)) {
+                PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, requesterId);
             try (ResultSet results = statement.executeQuery()) {
-                while (results.next()) reservations.add(mapReservation(results));
+                while (results.next())
+                    reservations.add(mapReservation(results));
             }
         }
         return reservations;
@@ -1216,8 +1240,9 @@ public final class AccountRepository {
                 + "FROM reservations ORDER BY requested_date, reservation_id";
         List<Reservation> reservations = new ArrayList<>();
         try (PreparedStatement statement = connection.prepareStatement(sql);
-             ResultSet results = statement.executeQuery()) {
-            while (results.next()) reservations.add(mapReservation(results));
+                ResultSet results = statement.executeQuery()) {
+            while (results.next())
+                reservations.add(mapReservation(results));
         }
         return reservations;
     }
@@ -1227,8 +1252,8 @@ public final class AccountRepository {
         String sql = "SELECT landmark_id, x_coordinate, y_coordinate "
                 + "FROM campus_map_landmarks ORDER BY landmark_id";
         try (Connection connection = DatabaseConnection.getConnection();
-             PreparedStatement statement = connection.prepareStatement(sql);
-             ResultSet results = statement.executeQuery()) {
+                PreparedStatement statement = connection.prepareStatement(sql);
+                ResultSet results = statement.executeQuery()) {
             while (results.next()) {
                 landmarks.put(results.getString("landmark_id"),
                         new CampusMapLayout.Point(results.getBigDecimal("x_coordinate").doubleValue(),
@@ -1239,7 +1264,7 @@ public final class AccountRepository {
     }
 
     public CampusMapLayout.Point saveCampusMapLandmark(String landmarkId, double x, double y,
-                                                       String administratorId) throws SQLException {
+            String administratorId) throws SQLException {
         BigDecimal xCoordinate = mapCoordinate(x);
         BigDecimal yCoordinate = mapCoordinate(y);
         inCampusMapTransaction(connection -> {
@@ -1251,7 +1276,8 @@ public final class AccountRepository {
 
     public void resetCampusMapLandmarks(CampusMapLayout defaultLayout, String administratorId)
             throws SQLException {
-        if (defaultLayout == null) throw new IllegalArgumentException("The default campus map layout is required.");
+        if (defaultLayout == null)
+            throw new IllegalArgumentException("The default campus map layout is required.");
         inCampusMapTransaction(connection -> {
             lockCampusMapAdministrator(connection, administratorId);
             for (Map.Entry<String, CampusMapLayout.Point> entry : defaultLayout.getLocations().entrySet()) {
@@ -1272,7 +1298,7 @@ public final class AccountRepository {
         String sql = "SELECT slot_number, slot_type, zone_type, is_active FROM parking_slots ORDER BY slot_number";
         List<ParkingSlot> slots = new ArrayList<>();
         try (PreparedStatement statement = connection.prepareStatement(sql);
-             ResultSet results = statement.executeQuery()) {
+                ResultSet results = statement.executeQuery()) {
             while (results.next()) {
                 boolean active = results.getBoolean("is_active");
                 ParkingSlot slot = new ParkingSlot(results.getString("slot_number"),
@@ -1302,8 +1328,9 @@ public final class AccountRepository {
                 + "ORDER BY pr.entry_time, pr.record_id";
         List<ParkingRecord> records = new ArrayList<>();
         try (PreparedStatement statement = connection.prepareStatement(sql);
-             ResultSet results = statement.executeQuery()) {
-            while (results.next()) records.add(mapParkingRecord(results));
+                ResultSet results = statement.executeQuery()) {
+            while (results.next())
+                records.add(mapParkingRecord(results));
         }
         return records;
     }
@@ -1362,7 +1389,7 @@ public final class AccountRepository {
     }
 
     public void updateParkingSlot(String slotNumber, String slotType, String zoneType,
-                                  String administratorId) throws SQLException {
+            String administratorId) throws SQLException {
         validateParkingSlot(new ParkingSlot(slotNumber, slotType, zoneType, true));
         inTransaction(connection -> {
             lockApprovedParkingAdministrator(connection, administratorId);
@@ -1427,7 +1454,8 @@ public final class AccountRepository {
                 "SELECT is_active FROM parking_slots WHERE slot_number = ? FOR UPDATE")) {
             statement.setString(1, slotNumber);
             try (ResultSet results = statement.executeQuery()) {
-                if (!results.next()) throw new SlotManagementException("Slot not found.");
+                if (!results.next())
+                    throw new SlotManagementException("Slot not found.");
                 if (!results.getBoolean("is_active")) {
                     throw new SlotManagementException("Inactive slots cannot be edited or deleted.");
                 }
@@ -1507,12 +1535,13 @@ public final class AccountRepository {
                 || !reservation.getSlotNumber().equals(record.getSlotNumber())) {
             throw new IllegalArgumentException("The Visitor parking record must match its reservation.");
         }
-        boolean[] updated = {false};
+        boolean[] updated = { false };
         inTransaction(connection -> {
             lockVisitorAccount(connection, reservation.getRequesterId());
             lockActiveParkingSlot(connection, reservation.getSlotNumber());
             if (!updateVisitorReservation(connection, reservation, "Approved",
-                    reservation.getSlotNumber())) return;
+                    reservation.getSlotNumber()))
+                return;
             ensureNoActiveParkingRecord(connection, reservation.getSlotNumber());
             insertParkingRecord(connection, record);
             updated[0] = true;
@@ -1521,17 +1550,18 @@ public final class AccountRepository {
     }
 
     public boolean recordVisitorDeparture(Reservation reservation, String recordId,
-                                          LocalDateTime exitTime) throws SQLException {
+            LocalDateTime exitTime) throws SQLException {
         validateVisitorReservation(reservation);
         if (recordId == null || exitTime == null) {
             throw new IllegalArgumentException("A parking record and departure time are required.");
         }
-        boolean[] updated = {false};
+        boolean[] updated = { false };
         inTransaction(connection -> {
             lockVisitorAccount(connection, reservation.getRequesterId());
             lockActiveParkingSlot(connection, reservation.getSlotNumber());
             if (!updateVisitorReservation(connection, reservation, "Arrived",
-                    reservation.getSlotNumber())) return;
+                    reservation.getSlotNumber()))
+                return;
             try (PreparedStatement statement = connection.prepareStatement(
                     "UPDATE parking_records SET exit_time = ? WHERE record_id = ? AND reservation_id = ? "
                             + "AND user_id = ? AND slot_number = ? AND exit_time IS NULL")) {
@@ -1550,7 +1580,7 @@ public final class AccountRepository {
     }
 
     public void recordParkingExit(String recordId, String slotNumber, String userId,
-                                  LocalDateTime exitTime) throws SQLException {
+            LocalDateTime exitTime) throws SQLException {
         if (recordId == null || slotNumber == null || userId == null || exitTime == null) {
             throw new IllegalArgumentException("A parking record, slot, account, and exit time are required.");
         }
@@ -1575,7 +1605,8 @@ public final class AccountRepository {
                 "SELECT slot_number FROM parking_slots WHERE slot_number = ? AND is_active = TRUE FOR UPDATE")) {
             statement.setString(1, slotNumber);
             try (ResultSet results = statement.executeQuery()) {
-                if (!results.next()) throw new SQLException("The parking slot does not exist or is inactive.");
+                if (!results.next())
+                    throw new SQLException("The parking slot does not exist or is inactive.");
             }
         }
     }
@@ -1586,7 +1617,8 @@ public final class AccountRepository {
                         + "LIMIT 1 FOR UPDATE")) {
             statement.setString(1, slotNumber);
             try (ResultSet results = statement.executeQuery()) {
-                if (results.next()) throw new SQLException("The parking slot already has an active parking record.");
+                if (results.next())
+                    throw new SQLException("The parking slot already has an active parking record.");
             }
         }
     }
@@ -1596,7 +1628,7 @@ public final class AccountRepository {
     }
 
     private void ensureNoActiveReservation(Connection connection, String slotNumber,
-                                           String exceptReservationId) throws SQLException {
+            String exceptReservationId) throws SQLException {
         String sql = "SELECT reservation_id FROM reservations WHERE slot_number = ? "
                 + "AND reservation_status IN ('APPROVED', 'ARRIVED') "
                 + "AND (reservation_status = 'ARRIVED' OR end_at IS NULL "
@@ -1605,22 +1637,27 @@ public final class AccountRepository {
                 + " LIMIT 1 FOR UPDATE";
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, slotNumber);
-            if (exceptReservationId != null) statement.setString(2, exceptReservationId);
+            if (exceptReservationId != null)
+                statement.setString(2, exceptReservationId);
             try (ResultSet results = statement.executeQuery()) {
-                if (results.next()) throw new SQLException("The parking slot is reserved.");
+                if (results.next())
+                    throw new SQLException("The parking slot is reserved.");
             }
         }
     }
 
     private boolean requireVisitorReservationStatus(Connection connection, Reservation reservation,
-                                                    String expectedStatus) throws SQLException {
+            String expectedStatus) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 "SELECT reservation_status FROM reservations WHERE reservation_id = ? "
                         + "AND requester_id = ? AND requester_role = 'VISITOR' FOR UPDATE")) {
             statement.setString(1, reservation.getReservationId());
             statement.setString(2, reservation.getRequesterId());
             try (ResultSet results = statement.executeQuery()) {
-                return results.next() && expectedStatus.equals(results.getString("reservation_status"));
+                if (!results.next() || !expectedStatus.equals(results.getString("reservation_status"))) {
+                    throw new SQLException("The Visitor reservation status changed.");
+                }
+                return true;
             }
         }
     }
@@ -1660,21 +1697,22 @@ public final class AccountRepository {
     }
 
     public boolean createBootstrapAdministrator(String userId, String username,
-                                                String passwordHash, String fullName)
+            String passwordHash, String fullName)
             throws SQLException {
         try (Connection connection = DatabaseConnection.getConnection()) {
             boolean lockAcquired = false;
             try {
                 try (PreparedStatement lock = connection.prepareStatement(
                         "SELECT GET_LOCK('parking_kaboss_admin_bootstrap', 10)");
-                     ResultSet result = lock.executeQuery()) {
+                        ResultSet result = lock.executeQuery()) {
                     lockAcquired = result.next() && result.getInt(1) == 1;
                 }
-                if (!lockAcquired) throw new SQLException("Could not acquire the Administrator bootstrap lock.");
+                if (!lockAcquired)
+                    throw new SQLException("Could not acquire the Administrator bootstrap lock.");
                 connection.setAutoCommit(false);
                 try (PreparedStatement existing = connection.prepareStatement(
                         "SELECT user_id FROM user_accounts WHERE user_role = 'PARKING_ADMINISTRATOR' LIMIT 1 FOR UPDATE");
-                     ResultSet results = existing.executeQuery()) {
+                        ResultSet results = existing.executeQuery()) {
                     if (results.next()) {
                         connection.rollback();
                         return false;
@@ -1707,9 +1745,9 @@ public final class AccountRepository {
     }
 
     private String reviewInitialRegistration(String username, String administratorId,
-                                             LocalDate reviewDate, boolean approve, String reason)
+            LocalDate reviewDate, boolean approve, String reason)
             throws SQLException {
-        final String[] result = {"NOT_FOUND"};
+        final String[] result = { "NOT_FOUND" };
         inTransaction(connection -> {
             String accountId = null;
             try (PreparedStatement account = connection.prepareStatement(
@@ -1717,7 +1755,8 @@ public final class AccountRepository {
                             + "WHERE username = ? AND user_role IN ('STUDENT', 'SCHOOL_PERSONNEL') FOR UPDATE")) {
                 account.setString(1, username);
                 try (ResultSet rows = account.executeQuery()) {
-                    if (!rows.next()) return;
+                    if (!rows.next())
+                        return;
                     accountId = rows.getString("user_id");
                     if (!"PENDING".equalsIgnoreCase(rows.getString("registration_status"))) {
                         result[0] = "NOT_PENDING";
@@ -1799,7 +1838,7 @@ public final class AccountRepository {
 
     private boolean exists(String sql, String value) throws SQLException {
         try (Connection connection = DatabaseConnection.getConnection();
-             PreparedStatement statement = connection.prepareStatement(sql)) {
+                PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, value);
             try (ResultSet results = statement.executeQuery()) {
                 return results.next();
@@ -1808,7 +1847,7 @@ public final class AccountRepository {
     }
 
     private void insertAccount(Connection connection, String userId, String username, String passwordHash,
-                               String role, String fullName, String profileInfo, String status)
+            String role, String fullName, String profileInfo, String status)
             throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 "INSERT INTO user_accounts (user_id, username, password_hash, user_role, full_name, "
@@ -1825,7 +1864,7 @@ public final class AccountRepository {
     }
 
     private void insertInitialVehicle(Connection connection, String vehicleId, String ownerId,
-                                      String category, String vehicleType, String plateNumber)
+            String category, String vehicleType, String plateNumber)
             throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 "INSERT INTO vehicles (vehicle_id, owner_id, plate_number, vehicle_type, sticker_category, "
@@ -1841,9 +1880,9 @@ public final class AccountRepository {
     }
 
     private void insertInitialApplication(Connection connection, String applicationId, String vehicleId,
-                                          String ownerId, String applicationType, String fullName,
-                                          String identificationNumber, String programOrDepartment,
-                                          String vehicleType, String plateNumber) throws SQLException {
+            String ownerId, String applicationType, String fullName,
+            String identificationNumber, String programOrDepartment,
+            String vehicleType, String plateNumber) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 "INSERT INTO vehicle_applications (application_id, vehicle_id, owner_id, application_type, "
                         + "fee_amount, applicant_name, identification_number, program_or_department, vehicle_type, "
@@ -1903,8 +1942,9 @@ public final class AccountRepository {
     private List<VehicleApplication> findApplications(String sql, String parameter) throws SQLException {
         List<VehicleApplication> applications = new ArrayList<>();
         try (Connection connection = DatabaseConnection.getConnection();
-             PreparedStatement statement = connection.prepareStatement(sql)) {
-            if (parameter != null) statement.setString(1, parameter);
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            if (parameter != null)
+                statement.setString(1, parameter);
             try (ResultSet results = statement.executeQuery()) {
                 while (results.next()) {
                     VehicleApplication application = VehicleApplication.fromDatabase(
@@ -1938,12 +1978,14 @@ public final class AccountRepository {
                 + "FROM vehicle_reminders vr WHERE NOT EXISTS ("
                 + "SELECT 1 FROM vehicle_applications va WHERE va.vehicle_id = vr.vehicle_id "
                 + "AND va.application_status = 'APPROVED' AND va.reviewed_at >= vr.created_at)";
-        if (ownerId != null) sql += " AND vr.owner_id = ?";
+        if (ownerId != null)
+            sql += " AND vr.owner_id = ?";
         sql += " ORDER BY vr.created_at, vr.reminder_id";
         List<VehicleReminder> reminders = new ArrayList<>();
         try (Connection connection = DatabaseConnection.getConnection();
-             PreparedStatement statement = connection.prepareStatement(sql)) {
-            if (ownerId != null) statement.setString(1, ownerId);
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            if (ownerId != null)
+                statement.setString(1, ownerId);
             try (ResultSet results = statement.executeQuery()) {
                 while (results.next()) {
                     Timestamp createdAt = results.getTimestamp("created_at");
@@ -2007,13 +2049,14 @@ public final class AccountRepository {
     }
 
     private boolean plateNumberExistsForOtherVehicle(Connection connection, String plateNumber,
-                                                     String vehicleId) throws SQLException {
+            String vehicleId) throws SQLException {
         String sql = vehicleId == null
                 ? "SELECT vehicle_id FROM vehicles WHERE plate_number = ? LIMIT 1 FOR UPDATE"
                 : "SELECT vehicle_id FROM vehicles WHERE plate_number = ? AND vehicle_id <> ? LIMIT 1 FOR UPDATE";
         try (PreparedStatement vehicle = connection.prepareStatement(sql)) {
             vehicle.setString(1, plateNumber);
-            if (vehicleId != null) vehicle.setString(2, vehicleId);
+            if (vehicleId != null)
+                vehicle.setString(2, vehicleId);
             try (ResultSet rows = vehicle.executeQuery()) {
                 return rows.next();
             }
@@ -2021,9 +2064,9 @@ public final class AccountRepository {
     }
 
     private void insertVehicleApplication(Connection connection, String applicationId, String vehicleId,
-                                          String ownerId, String applicationType, int fee,
-                                          String applicantName, String identificationNumber,
-                                          String programOrDepartment, String vehicleType, String plateNumber)
+            String ownerId, String applicationType, int fee,
+            String applicantName, String identificationNumber,
+            String programOrDepartment, String vehicleType, String plateNumber)
             throws SQLException {
         try (PreparedStatement application = connection.prepareStatement(
                 "INSERT INTO vehicle_applications (application_id, vehicle_id, owner_id, application_type, "
@@ -2055,7 +2098,8 @@ public final class AccountRepository {
             try (PreparedStatement statement = connection.prepareStatement(sql)) {
                 statement.setString(1, vehicleId);
                 try (ResultSet rows = statement.executeQuery()) {
-                    if (rows.next()) return true;
+                    if (rows.next())
+                        return true;
                 }
             }
         }
@@ -2063,7 +2107,7 @@ public final class AccountRepository {
     }
 
     private LocalDate lockReminderVehicle(Connection connection, String vehicleId, String ownerId,
-                                          String plateNumber) throws SQLException {
+            String plateNumber) throws SQLException {
         try (PreparedStatement vehicle = connection.prepareStatement(
                 "SELECT expiration_date FROM vehicles WHERE vehicle_id = ? AND owner_id = ? "
                         + "AND plate_number = ? AND registration_status = 'APPROVED' FOR UPDATE")) {
@@ -2071,7 +2115,8 @@ public final class AccountRepository {
             vehicle.setString(2, ownerId);
             vehicle.setString(3, plateNumber);
             try (ResultSet rows = vehicle.executeQuery()) {
-                if (!rows.next()) return null;
+                if (!rows.next())
+                    return null;
                 Date expirationDate = rows.getDate("expiration_date");
                 return expirationDate == null ? null : expirationDate.toLocalDate();
             }
@@ -2079,7 +2124,7 @@ public final class AccountRepository {
     }
 
     private void insertVehicleReminder(Connection connection, VehicleReminder reminder,
-                                       String administratorId) throws SQLException {
+            String administratorId) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 "INSERT INTO vehicle_reminders (vehicle_id, owner_id, plate_number, message, created_at, "
                         + "is_manual, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)")) {
@@ -2166,7 +2211,8 @@ public final class AccountRepository {
                 "SELECT user_id FROM user_accounts WHERE user_id = ? AND user_role = 'VISITOR' FOR UPDATE")) {
             statement.setString(1, requesterId);
             try (ResultSet results = statement.executeQuery()) {
-                if (!results.next()) throw new SQLException("Visitor account was not found.");
+                if (!results.next())
+                    throw new SQLException("Visitor account was not found.");
             }
         }
     }
@@ -2195,12 +2241,15 @@ public final class AccountRepository {
 
     private void setTimestamp(PreparedStatement statement, int parameter, LocalDateTime value)
             throws SQLException {
-        if (value == null) statement.setNull(parameter, java.sql.Types.TIMESTAMP);
-        else statement.setTimestamp(parameter, Timestamp.valueOf(value));
+        if (value == null)
+            statement.setNull(parameter, java.sql.Types.TIMESTAMP);
+        else
+            statement.setTimestamp(parameter, Timestamp.valueOf(value));
     }
 
     private BigDecimal mapCoordinate(double value) throws SQLException {
-        if (!Double.isFinite(value)) throw new SQLException("Campus map coordinates must be finite.");
+        if (!Double.isFinite(value))
+            throw new SQLException("Campus map coordinates must be finite.");
         BigDecimal coordinate = BigDecimal.valueOf(value).setScale(4, RoundingMode.HALF_UP);
         if (coordinate.compareTo(new BigDecimal("0.1200")) < 0
                 || coordinate.compareTo(new BigDecimal("0.8800")) > 0) {
@@ -2216,13 +2265,14 @@ public final class AccountRepository {
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, administratorId);
             try (ResultSet results = statement.executeQuery()) {
-                if (!results.next()) throw new SQLException("An approved Parking Administrator is required.");
+                if (!results.next())
+                    throw new SQLException("An approved Parking Administrator is required.");
             }
         }
     }
 
     private void upsertCampusMapLandmark(Connection connection, String landmarkId, BigDecimal x,
-                                         BigDecimal y, String administratorId) throws SQLException {
+            BigDecimal y, String administratorId) throws SQLException {
         String sql = "INSERT INTO campus_map_landmarks "
                 + "(landmark_id, x_coordinate, y_coordinate, updated_by) VALUES (?, ?, ?, ?) "
                 + "ON DUPLICATE KEY UPDATE x_coordinate = ?, y_coordinate = ?, updated_by = ?";
@@ -2244,7 +2294,7 @@ public final class AccountRepository {
             try {
                 try (PreparedStatement statement = connection.prepareStatement(
                         "SELECT GET_LOCK('parking_kaboss_campus_map_layout', 10)");
-                     ResultSet results = statement.executeQuery()) {
+                        ResultSet results = statement.executeQuery()) {
                     if (!results.next() || results.getInt(1) != 1) {
                         throw new SQLException("Timed out waiting to update the campus map layout.");
                     }
@@ -2270,7 +2320,7 @@ public final class AccountRepository {
                 if (lockAcquired) {
                     try (PreparedStatement statement = connection.prepareStatement(
                             "SELECT RELEASE_LOCK('parking_kaboss_campus_map_layout')");
-                         ResultSet results = statement.executeQuery()) {
+                            ResultSet results = statement.executeQuery()) {
                         if (!results.next() || results.getInt(1) != 1) {
                             throw new SQLException("Unable to release the campus map update lock.");
                         }
@@ -2316,7 +2366,7 @@ public final class AccountRepository {
         private final List<ParkingRecord> records;
 
         public ParkingStateSnapshot(List<ParkingSlot> slots, List<Reservation> reservations,
-                                    List<ParkingRecord> records) {
+                List<ParkingRecord> records) {
             this.slots = copySlots(slots);
             this.reservations = copyReservations(reservations);
             this.records = copyRecords(records);
@@ -2336,19 +2386,22 @@ public final class AccountRepository {
 
         private static List<ParkingSlot> copySlots(List<ParkingSlot> source) {
             List<ParkingSlot> copies = new ArrayList<>();
-            for (ParkingSlot slot : source) copies.add(slot.copy());
+            for (ParkingSlot slot : source)
+                copies.add(slot.copy());
             return Collections.unmodifiableList(copies);
         }
 
         private static List<Reservation> copyReservations(List<Reservation> source) {
             List<Reservation> copies = new ArrayList<>();
-            for (Reservation reservation : source) copies.add(reservation.copy());
+            for (Reservation reservation : source)
+                copies.add(reservation.copy());
             return Collections.unmodifiableList(copies);
         }
 
         private static List<ParkingRecord> copyRecords(List<ParkingRecord> source) {
             List<ParkingRecord> copies = new ArrayList<>();
-            for (ParkingRecord record : source) copies.add(record.copy());
+            for (ParkingRecord record : source)
+                copies.add(record.copy());
             return Collections.unmodifiableList(copies);
         }
     }
@@ -2377,10 +2430,10 @@ public final class AccountRepository {
         private final String department;
 
         private AccountRecord(String userId, String username, String passwordHash, UserType userType,
-                              String fullName, String profileInfo, LocalDateTime registeredAt,
-                              String registrationStatus, String registrationRejectionReason,
-                              String studentNumber, String courseYear, String personnelNumber,
-                              String department) {
+                String fullName, String profileInfo, LocalDateTime registeredAt,
+                String registrationStatus, String registrationRejectionReason,
+                String studentNumber, String courseYear, String personnelNumber,
+                String department) {
             this.userId = userId;
             this.username = username;
             this.passwordHash = passwordHash;
@@ -2396,18 +2449,56 @@ public final class AccountRepository {
             this.department = department;
         }
 
-        public String getUserId() { return userId; }
-        public String getUsername() { return username; }
-        public String getPasswordHash() { return passwordHash; }
-        public UserType getUserType() { return userType; }
-        public String getFullName() { return fullName; }
-        public String getProfileInfo() { return profileInfo; }
-        public LocalDateTime getRegisteredAt() { return registeredAt; }
-        public String getRegistrationStatus() { return registrationStatus; }
-        public String getRegistrationRejectionReason() { return registrationRejectionReason; }
-        public String getStudentNumber() { return studentNumber; }
-        public String getCourseYear() { return courseYear; }
-        public String getPersonnelNumber() { return personnelNumber; }
-        public String getDepartment() { return department; }
+        public String getUserId() {
+            return userId;
+        }
+
+        public String getUsername() {
+            return username;
+        }
+
+        public String getPasswordHash() {
+            return passwordHash;
+        }
+
+        public UserType getUserType() {
+            return userType;
+        }
+
+        public String getFullName() {
+            return fullName;
+        }
+
+        public String getProfileInfo() {
+            return profileInfo;
+        }
+
+        public LocalDateTime getRegisteredAt() {
+            return registeredAt;
+        }
+
+        public String getRegistrationStatus() {
+            return registrationStatus;
+        }
+
+        public String getRegistrationRejectionReason() {
+            return registrationRejectionReason;
+        }
+
+        public String getStudentNumber() {
+            return studentNumber;
+        }
+
+        public String getCourseYear() {
+            return courseYear;
+        }
+
+        public String getPersonnelNumber() {
+            return personnelNumber;
+        }
+
+        public String getDepartment() {
+            return department;
+        }
     }
 }
