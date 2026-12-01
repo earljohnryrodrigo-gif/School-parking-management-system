@@ -1,6 +1,5 @@
 import service.ParkingService;
 import database.DatabaseException;
-import ui.AccountTypeSelectionPanel;
 import ui.DashboardPanel;
 import ui.LoginPanel;
 import ui.SignupPanel;
@@ -40,15 +39,9 @@ public class Main {
                 dashboard[0].refreshAll();
                 cards.show(root, "DASHBOARD");
             };
-            AccountTypeSelectionPanel selection = new AccountTypeSelectionPanel(
-                    () -> cards.show(root, "LOGIN"), type -> cards.show(root, "SIGNUP_" + type.name()));
-            root.add(selection, "ACCOUNT_TYPES");
-            root.add(new SignupPanel(service, model.UserType.STUDENT,
-                    () -> cards.show(root, "ACCOUNT_TYPES"), null, showDashboard), "SIGNUP_STUDENT");
-            root.add(new ui.VisitorSignupPanel(service,
-                    () -> cards.show(root, "ACCOUNT_TYPES")), "SIGNUP_VISITOR");
-            root.add(new LoginPanel(service, () -> cards.show(root, "ACCOUNT_TYPES"),
-                    () -> cards.show(root, "ACCOUNT_TYPES"), showDashboard), "LOGIN");
+            Runnable showSignup = () -> cards.show(root, "SIGNUP");
+            root.add(new SignupPanel(service, () -> cards.show(root, "LOGIN")), "SIGNUP");
+            root.add(new LoginPanel(service, showSignup, showDashboard), "LOGIN");
             DashboardPanel mainDashboard = new DashboardPanel(service, () -> cards.show(root, "LOGIN"));
             dashboard[0] = mainDashboard;
             root.add(mainDashboard, "DASHBOARD");

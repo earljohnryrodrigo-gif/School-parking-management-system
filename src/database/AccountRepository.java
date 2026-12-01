@@ -31,6 +31,16 @@ import java.util.UUID;
 public final class AccountRepository {
     private static final DateTimeFormatter RESERVATION_FORMAT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+    private final ParkingStateConnectionProvider parkingStateConnectionProvider;
+
+    public AccountRepository() {
+        this(DatabaseConnection::getConnection);
+    }
+
+    AccountRepository(ParkingStateConnectionProvider connectionProvider) {
+        if (connectionProvider == null) throw new IllegalArgumentException("Connection provider is required.");
+        this.parkingStateConnectionProvider = connectionProvider;
+    }
 
     public AccountRecord findAccountByUsername(String username) throws SQLException {
         String sql = accountSelect() + " WHERE ua.username = ?";
@@ -101,26 +111,9 @@ public final class AccountRepository {
     }
 
     public void createVisitorRegistration(String userId, String username, String passwordHash,
-                                          String fullName, String vehicleType, String plateNumber,
-                                          String purpose, LocalDate requestedDate,
-                                          String reservationId) throws SQLException {
-        inTransaction(connection -> {
-            insertAccount(connection, userId, username, passwordHash, "VISITOR", fullName,
-                    "Visitor", "APPROVED");
-            try (PreparedStatement statement = connection.prepareStatement(
-                    "INSERT INTO reservations (reservation_id, requester_id, requester_role, requester_name, "
-                            + "plate_number, vehicle_type, visit_purpose, requested_date, reservation_status) "
-                            + "VALUES (?, ?, 'VISITOR', ?, ?, ?, ?, ?, 'PENDING')")) {
-                statement.setString(1, reservationId);
-                statement.setString(2, userId);
-                statement.setString(3, fullName);
-                statement.setString(4, plateNumber);
-                statement.setString(5, vehicleType);
-                statement.setString(6, purpose);
-                statement.setDate(7, Date.valueOf(requestedDate));
-                statement.executeUpdate();
-            }
-        });
+                                          String fullName, String contactInformation) throws SQLException {
+        inTransaction(connection -> insertAccount(connection, userId, username, passwordHash,
+                "VISITOR", fullName, contactInformation, "APPROVED"));
     }
 
     public Reservation findActiveVisitorReservation(String requesterId) throws SQLException {
@@ -166,28 +159,35 @@ public final class AccountRepository {
         return created[0];
     }
 
-    public void updateVisitorReservation(Reservation reservation) throws SQLException {
+    public boolean updateVisitorReservation(Reservation reservation, String expectedStatus) throws SQLException {
         validateVisitorReservation(reservation);
+        String expectedSlotNumber = "PENDING".equals(databaseReservationStatus(expectedStatus))
+                ? null : reservation.getSlotNumber();
+        boolean[] updated = {false};
         inTransaction(connection -> {
             lockVisitorAccount(connection, reservation.getRequesterId());
-            updateVisitorReservation(connection, reservation);
+            updated[0] = updateVisitorReservation(connection, reservation, expectedStatus,
+                    expectedSlotNumber);
         });
+        return updated[0];
     }
 
-    public void updateVisitorReservation(Reservation reservation, ParkingSlot slot) throws SQLException {
+    public boolean updateVisitorReservation(Reservation reservation, ParkingSlot slot) throws SQLException {
         validateVisitorReservation(reservation);
         if (slot == null || !"Visitor".equalsIgnoreCase(slot.getZoneType())
                 || !slot.getSlotNumber().equals(reservation.getSlotNumber())) {
             throw new IllegalArgumentException("The assigned Visitor slot must match the reservation.");
         }
+        boolean[] updated = {false};
         inTransaction(connection -> {
             lockVisitorAccount(connection, reservation.getRequesterId());
+            if (!requireVisitorReservationStatus(connection, reservation, "PENDING")) return;
             ensureVisitorSlotExists(connection, slot);
-            requireVisitorReservationStatus(connection, reservation, "PENDING");
             ensureNoActiveParkingRecord(connection, slot.getSlotNumber());
             ensureNoActiveReservation(connection, slot.getSlotNumber(), reservation.getReservationId());
-            updateVisitorReservation(connection, reservation);
+            updated[0] = updateVisitorReservation(connection, reservation, "Pending", null);
         });
+        return updated[0];
     }
 
     private void validateVisitorReservation(Reservation reservation) {
@@ -221,11 +221,21 @@ public final class AccountRepository {
         }
     }
 
-    private void updateVisitorReservation(Connection connection, Reservation reservation) throws SQLException {
+    private boolean updateVisitorReservation(Connection connection, Reservation reservation,
+                                             String expectedStatus, String expectedSlotNumber)
+            throws SQLException {
+        String expectedDatabaseStatus = databaseReservationStatus(expectedStatus);
+        String nextDatabaseStatus = databaseReservationStatus(reservation.getStatus());
+        if (!isValidVisitorStatusTransition(expectedDatabaseStatus, nextDatabaseStatus)) {
+            throw new IllegalArgumentException("The Visitor reservation status transition is not allowed.");
+        }
+        String slotCondition = expectedSlotNumber == null
+                ? "AND slot_number IS NULL " : "AND slot_number = ? ";
         try (PreparedStatement statement = connection.prepareStatement(
                 "UPDATE reservations SET reservation_status = ?, slot_number = ?, start_at = ?, end_at = ?, "
                         + "rejection_reason = ?, arrived_at = ?, departed_at = ?, no_show_at = ? "
-                        + "WHERE reservation_id = ? AND requester_id = ? AND requester_role = 'VISITOR'")) {
+                        + "WHERE reservation_id = ? AND requester_id = ? AND requester_role = 'VISITOR' "
+                        + "AND reservation_status = ? " + slotCondition)) {
             statement.setString(1, databaseReservationStatus(reservation.getStatus()));
             statement.setString(2, reservation.getSlotNumber());
             setTimestamp(statement, 3, reservation.getStartDateTime());
@@ -236,10 +246,19 @@ public final class AccountRepository {
             setTimestamp(statement, 8, reservation.getNoShowAt());
             statement.setString(9, reservation.getReservationId());
             statement.setString(10, reservation.getRequesterId());
-            if (statement.executeUpdate() != 1) {
-                throw new SQLException("Visitor reservation was not found for status update.");
-            }
+            statement.setString(11, expectedDatabaseStatus);
+            if (expectedSlotNumber != null) statement.setString(12, expectedSlotNumber);
+            return statement.executeUpdate() == 1;
         }
+    }
+
+    private boolean isValidVisitorStatusTransition(String expectedStatus, String nextStatus) {
+        return switch (expectedStatus) {
+            case "PENDING" -> "APPROVED".equals(nextStatus) || "REJECTED".equals(nextStatus);
+            case "APPROVED" -> "ARRIVED".equals(nextStatus) || "NO_SHOW".equals(nextStatus);
+            case "ARRIVED" -> "DEPARTED".equals(nextStatus);
+            default -> false;
+        };
     }
 
     public void createPersonnelReservation(Reservation reservation) throws SQLException {
@@ -1185,13 +1204,18 @@ public final class AccountRepository {
     }
 
     public List<Reservation> findAllReservations() throws SQLException {
+        try (Connection connection = DatabaseConnection.getConnection()) {
+            return findAllReservations(connection);
+        }
+    }
+
+    private List<Reservation> findAllReservations(Connection connection) throws SQLException {
         String sql = "SELECT reservation_id, requester_id, requester_name, requester_role, slot_number, "
                 + "start_at, end_at, reservation_status, vehicle_id, plate_number, vehicle_type, "
                 + "visit_purpose, requested_date, rejection_reason, arrived_at, departed_at, no_show_at "
                 + "FROM reservations ORDER BY requested_date, reservation_id";
         List<Reservation> reservations = new ArrayList<>();
-        try (Connection connection = DatabaseConnection.getConnection();
-             PreparedStatement statement = connection.prepareStatement(sql);
+        try (PreparedStatement statement = connection.prepareStatement(sql);
              ResultSet results = statement.executeQuery()) {
             while (results.next()) reservations.add(mapReservation(results));
         }
@@ -1239,10 +1263,15 @@ public final class AccountRepository {
     }
 
     public List<ParkingSlot> findAllParkingSlots() throws SQLException {
+        try (Connection connection = DatabaseConnection.getConnection()) {
+            return findAllParkingSlots(connection);
+        }
+    }
+
+    private List<ParkingSlot> findAllParkingSlots(Connection connection) throws SQLException {
         String sql = "SELECT slot_number, slot_type, zone_type, is_active FROM parking_slots ORDER BY slot_number";
         List<ParkingSlot> slots = new ArrayList<>();
-        try (Connection connection = DatabaseConnection.getConnection();
-             PreparedStatement statement = connection.prepareStatement(sql);
+        try (PreparedStatement statement = connection.prepareStatement(sql);
              ResultSet results = statement.executeQuery()) {
             while (results.next()) {
                 boolean active = results.getBoolean("is_active");
@@ -1256,6 +1285,12 @@ public final class AccountRepository {
     }
 
     public List<ParkingRecord> findAllParkingRecords() throws SQLException {
+        try (Connection connection = DatabaseConnection.getConnection()) {
+            return findAllParkingRecords(connection);
+        }
+    }
+
+    private List<ParkingRecord> findAllParkingRecords(Connection connection) throws SQLException {
         String sql = "SELECT pr.record_id, pr.user_id, "
                 + "COALESCE(sp.student_number, pp.personnel_number, pr.user_id) AS holder_id, "
                 + "pr.vehicle_id, pr.reservation_id, pr.slot_number, pr.plate_number_snapshot, "
@@ -1266,12 +1301,33 @@ public final class AccountRepository {
                 + "LEFT JOIN personnel_profiles pp ON pp.user_id = pr.user_id "
                 + "ORDER BY pr.entry_time, pr.record_id";
         List<ParkingRecord> records = new ArrayList<>();
-        try (Connection connection = DatabaseConnection.getConnection();
-             PreparedStatement statement = connection.prepareStatement(sql);
+        try (PreparedStatement statement = connection.prepareStatement(sql);
              ResultSet results = statement.executeQuery()) {
             while (results.next()) records.add(mapParkingRecord(results));
         }
         return records;
+    }
+
+    public ParkingStateSnapshot findParkingStateSnapshot() throws SQLException {
+        try (Connection connection = parkingStateConnectionProvider.open()) {
+            connection.setReadOnly(true);
+            connection.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+            connection.setAutoCommit(false);
+            try {
+                List<ParkingSlot> slots = findAllParkingSlots(connection);
+                List<Reservation> reservations = findAllReservations(connection);
+                List<ParkingRecord> records = findAllParkingRecords(connection);
+                connection.commit();
+                return new ParkingStateSnapshot(slots, reservations, records);
+            } catch (SQLException | RuntimeException ex) {
+                try {
+                    connection.rollback();
+                } catch (SQLException rollbackError) {
+                    ex.addSuppressed(rollbackError);
+                }
+                throw ex;
+            }
+        }
     }
 
     public void ensureParkingSlots(List<ParkingSlot> slots) throws SQLException {
@@ -1444,33 +1500,38 @@ public final class AccountRepository {
         });
     }
 
-    public void recordVisitorArrival(Reservation reservation, ParkingRecord record) throws SQLException {
+    public boolean recordVisitorArrival(Reservation reservation, ParkingRecord record) throws SQLException {
         validateVisitorReservation(reservation);
         if (record == null || !reservation.getReservationId().equals(record.getReservationId())
                 || !reservation.getRequesterId().equals(record.getVisitorId())
                 || !reservation.getSlotNumber().equals(record.getSlotNumber())) {
             throw new IllegalArgumentException("The Visitor parking record must match its reservation.");
         }
+        boolean[] updated = {false};
         inTransaction(connection -> {
             lockVisitorAccount(connection, reservation.getRequesterId());
             lockActiveParkingSlot(connection, reservation.getSlotNumber());
-            requireVisitorReservationState(connection, reservation, "APPROVED");
+            if (!updateVisitorReservation(connection, reservation, "Approved",
+                    reservation.getSlotNumber())) return;
             ensureNoActiveParkingRecord(connection, reservation.getSlotNumber());
             insertParkingRecord(connection, record);
-            updateVisitorReservation(connection, reservation);
+            updated[0] = true;
         });
+        return updated[0];
     }
 
-    public void recordVisitorDeparture(Reservation reservation, String recordId,
-                                      LocalDateTime exitTime) throws SQLException {
+    public boolean recordVisitorDeparture(Reservation reservation, String recordId,
+                                          LocalDateTime exitTime) throws SQLException {
         validateVisitorReservation(reservation);
         if (recordId == null || exitTime == null) {
             throw new IllegalArgumentException("A parking record and departure time are required.");
         }
+        boolean[] updated = {false};
         inTransaction(connection -> {
             lockVisitorAccount(connection, reservation.getRequesterId());
             lockActiveParkingSlot(connection, reservation.getSlotNumber());
-            requireVisitorReservationState(connection, reservation, "ARRIVED");
+            if (!updateVisitorReservation(connection, reservation, "Arrived",
+                    reservation.getSlotNumber())) return;
             try (PreparedStatement statement = connection.prepareStatement(
                     "UPDATE parking_records SET exit_time = ? WHERE record_id = ? AND reservation_id = ? "
                             + "AND user_id = ? AND slot_number = ? AND exit_time IS NULL")) {
@@ -1483,8 +1544,9 @@ public final class AccountRepository {
                     throw new SQLException("The active Visitor parking record was not found for departure.");
                 }
             }
-            updateVisitorReservation(connection, reservation);
+            updated[0] = true;
         });
+        return updated[0];
     }
 
     public void recordParkingExit(String recordId, String slotNumber, String userId,
@@ -1550,33 +1612,15 @@ public final class AccountRepository {
         }
     }
 
-    private void requireVisitorReservationState(Connection connection, Reservation reservation,
-                                                String expectedState) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT reservation_status, slot_number FROM reservations WHERE reservation_id = ? "
-                        + "AND requester_id = ? AND requester_role = 'VISITOR' FOR UPDATE")) {
-            statement.setString(1, reservation.getReservationId());
-            statement.setString(2, reservation.getRequesterId());
-            try (ResultSet results = statement.executeQuery()) {
-                if (!results.next() || !expectedState.equals(results.getString("reservation_status"))
-                        || !reservation.getSlotNumber().equals(results.getString("slot_number"))) {
-                    throw new SQLException("The Visitor reservation status or assigned slot changed.");
-                }
-            }
-        }
-    }
-
-    private void requireVisitorReservationStatus(Connection connection, Reservation reservation,
-                                                 String expectedStatus) throws SQLException {
+    private boolean requireVisitorReservationStatus(Connection connection, Reservation reservation,
+                                                    String expectedStatus) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 "SELECT reservation_status FROM reservations WHERE reservation_id = ? "
                         + "AND requester_id = ? AND requester_role = 'VISITOR' FOR UPDATE")) {
             statement.setString(1, reservation.getReservationId());
             statement.setString(2, reservation.getRequesterId());
             try (ResultSet results = statement.executeQuery()) {
-                if (!results.next() || !expectedStatus.equals(results.getString("reservation_status"))) {
-                    throw new SQLException("The Visitor reservation status changed.");
-                }
+                return results.next() && expectedStatus.equals(results.getString("reservation_status"));
             }
         }
     }
@@ -2257,8 +2301,56 @@ public final class AccountRepository {
     }
 
     @FunctionalInterface
+    interface ParkingStateConnectionProvider {
+        Connection open() throws SQLException;
+    }
+
+    @FunctionalInterface
     private interface SqlWork {
         void run(Connection connection) throws SQLException;
+    }
+
+    public static final class ParkingStateSnapshot {
+        private final List<ParkingSlot> slots;
+        private final List<Reservation> reservations;
+        private final List<ParkingRecord> records;
+
+        public ParkingStateSnapshot(List<ParkingSlot> slots, List<Reservation> reservations,
+                                    List<ParkingRecord> records) {
+            this.slots = copySlots(slots);
+            this.reservations = copyReservations(reservations);
+            this.records = copyRecords(records);
+        }
+
+        public List<ParkingSlot> getSlots() {
+            return copySlots(slots);
+        }
+
+        public List<Reservation> getReservations() {
+            return copyReservations(reservations);
+        }
+
+        public List<ParkingRecord> getRecords() {
+            return copyRecords(records);
+        }
+
+        private static List<ParkingSlot> copySlots(List<ParkingSlot> source) {
+            List<ParkingSlot> copies = new ArrayList<>();
+            for (ParkingSlot slot : source) copies.add(slot.copy());
+            return Collections.unmodifiableList(copies);
+        }
+
+        private static List<Reservation> copyReservations(List<Reservation> source) {
+            List<Reservation> copies = new ArrayList<>();
+            for (Reservation reservation : source) copies.add(reservation.copy());
+            return Collections.unmodifiableList(copies);
+        }
+
+        private static List<ParkingRecord> copyRecords(List<ParkingRecord> source) {
+            List<ParkingRecord> copies = new ArrayList<>();
+            for (ParkingRecord record : source) copies.add(record.copy());
+            return Collections.unmodifiableList(copies);
+        }
     }
 
     public static final class SlotManagementException extends SQLException {

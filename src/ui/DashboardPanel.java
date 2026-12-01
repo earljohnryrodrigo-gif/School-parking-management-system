@@ -55,7 +55,8 @@ public class DashboardPanel extends JPanel {
         @Override public boolean isCellEditable(int row, int column) { return false; }
     };
     private final DefaultTableModel pendingStudentModel = new DefaultTableModel(new String[]{
-            "Full Name", "Account Type", "ID", "Course / Department", "Username", "Vehicle Type", "Plate Number", "Registration Date", "Registration Status"}, 0) {
+            "Full Name", "Username", "Account Type", "Student ID", "Registration Date",
+            "Account Status", "Vehicle Type", "Plate Number"}, 0) {
         @Override public boolean isCellEditable(int row, int column) { return false; }
     };
 
@@ -96,7 +97,7 @@ public class DashboardPanel extends JPanel {
     private String adminSlotZone = "Student";
     private final JTextField userSearchField = new JTextField(18);
     private final JComboBox<String> userTypeFilter = new JComboBox<>(new String[]{"Students", "School Personnel", "Visitors"});
-    private final JLabel pendingStudentHeading = new JLabel("Pending Student and Personnel Registrations");
+    private final JLabel pendingStudentHeading = new JLabel("Pending Account Registrations");
     private final Timer expiryReminderTimer = new Timer(60_000, e -> refreshExpiryReminderBanner());
     private final Timer visitorNoShowTimer;
     private VehicleManagementPanel vehicleManagementPanel;
@@ -646,8 +647,8 @@ public class DashboardPanel extends JPanel {
         styleRegisteredUsersTable(registeredUsersTable);
         JTable pendingTable = new JTable(pendingStudentModel);
         styleUserTable(pendingTable);
-        setColumnWidths(pendingTable, new int[]{150, 125, 125, 170, 125, 115, 130, 115, 135});
-        pendingTable.getColumnModel().getColumn(8).setCellRenderer(accountStatusRenderer());
+        setColumnWidths(pendingTable, new int[]{150, 125, 125, 125, 115, 135, 115, 130});
+        pendingTable.getColumnModel().getColumn(5).setCellRenderer(accountStatusRenderer());
 
         JPanel toolbar = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 4));
         toolbar.setOpaque(false);
@@ -771,7 +772,7 @@ public class DashboardPanel extends JPanel {
             JOptionPane.showMessageDialog(this, "Select a pending Student registration first.");
             return;
         }
-        String username = String.valueOf(pendingStudentModel.getValueAt(selectedRow, 4));
+        String username = String.valueOf(pendingStudentModel.getValueAt(selectedRow, 1));
         String result;
         try {
             if (approve) {
@@ -944,11 +945,14 @@ public class DashboardPanel extends JPanel {
                 if (candidate.getUserId().equals(application.getOwnerId())) { account = candidate; break; }
             }
             if (account == null) continue;
-            pendingStudentModel.addRow(new Object[]{application.getApplicantName(), account.getUserType().getLabel(),
-                    application.getIdentificationNumber(), application.getProgramOrDepartment(), account.getName(),
-                    application.getVehicleType(), application.getPlateNumber(), application.getSubmittedAt().toLocalDate(), account.getRegistrationStatus()});
+            String studentId = account.getUserType() == UserType.STUDENT ? account.getStudentId() : "";
+            String registrationDate = account.getRegisteredAt() == null ? "—"
+                    : account.getRegisteredAt().toLocalDate().toString();
+            pendingStudentModel.addRow(new Object[]{application.getApplicantName(), account.getName(),
+                    account.getUserType().getLabel(), studentId, registrationDate,
+                    account.getRegistrationStatus(), application.getVehicleType(), application.getPlateNumber()});
         }
-        pendingStudentHeading.setText("Pending Student and Personnel Registrations (" + pendingStudentModel.getRowCount() + ")");
+        pendingStudentHeading.setText("Pending Account Registrations (" + pendingStudentModel.getRowCount() + ")");
     }
 
     private String displayFullName(ParkingService.UserAccount account) {

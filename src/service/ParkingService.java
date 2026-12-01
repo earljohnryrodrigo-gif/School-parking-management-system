@@ -155,19 +155,48 @@ public class ParkingService {
     private final Map<String, SchoolPersonnel> personnelMap = new HashMap<>();
     private final Map<String, Visitor> visitors = new HashMap<>();
 
-    private final List<ParkingSlot> slots = new ArrayList<>();
+    static final class ParkingState {
+        final List<ParkingSlot> slots;
+        final List<Reservation> reservations;
+        final List<ParkingRecord> records;
+
+        ParkingState() {
+            this(new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
+        }
+
+        ParkingState(List<ParkingSlot> slots, List<Reservation> reservations,
+                     List<ParkingRecord> records) {
+            this.slots = new ArrayList<>(slots);
+            this.reservations = new ArrayList<>(reservations);
+            this.records = new ArrayList<>(records);
+        }
+    }
+
+    private ParkingState parkingState = new ParkingState();
+    private final ParkingStateSnapshotLoader parkingStateSnapshotLoader;
     private final List<Vehicle> vehicles = new ArrayList<>();
     private final List<VehicleApplication> vehicleApplications = new ArrayList<>();
     private final List<VehicleReminder> vehicleReminders = new ArrayList<>();
-    private final List<Reservation> reservations = new ArrayList<>();
-    private final List<ParkingRecord> records = new ArrayList<>();
     private CampusMapLayout campusMapLayout = new CampusMapLayout();
+
+    interface ParkingStateSnapshotLoader {
+        AccountRepository.ParkingStateSnapshot load() throws SQLException;
+    }
 
     private UserAccount currentUser;
     private String lastLoginMessage = "";
 
     public ParkingService() {
+        this.parkingStateSnapshotLoader = accountRepository::findParkingStateSnapshot;
         seedInitialSlots();
+    }
+
+    ParkingService(ParkingStateSnapshotLoader snapshotLoader, ParkingState initialState) {
+        if (snapshotLoader == null || initialState == null) {
+            throw new IllegalArgumentException("A parking state loader and initial state are required.");
+        }
+        this.parkingStateSnapshotLoader = snapshotLoader;
+        this.parkingState = initialState;
     }
 
     private void seedInitialSlots() {
@@ -186,10 +215,7 @@ public class ParkingService {
         try {
             accountRepository.ensureParkingSlots(defaults);
             campusMapLayout = loadCampusMapLayout();
-            slots.addAll(accountRepository.findAllParkingSlots());
-            reservations.addAll(accountRepository.findAllReservations());
-            records.addAll(accountRepository.findAllParkingRecords());
-            restorePersistedSlotState();
+            parkingState = buildParkingState(accountRepository.findParkingStateSnapshot());
         } catch (SQLException ex) {
             throw new DatabaseException("Unable to load persisted parking state.", ex);
         }
@@ -205,18 +231,20 @@ public class ParkingService {
         return restored;
     }
 
-    private void restorePersistedSlotState() {
-        for (ParkingSlot slot : slots) {
+    private static void restorePersistedSlotState(List<ParkingSlot> targetSlots,
+                                                  List<Reservation> targetReservations,
+                                                  List<ParkingRecord> targetRecords) {
+        for (ParkingSlot slot : targetSlots) {
             slot.clearAssignments();
             slot.updateAvailability(slot.isActive());
         }
         LocalDateTime now = LocalDateTime.now();
-        for (Reservation reservation : reservations) {
+        for (Reservation reservation : targetReservations) {
             if ((reservation.getRequesterRole() != UserType.VISITOR
                     && reservation.getRequesterRole() != UserType.SCHOOL_PERSONNEL)
                     || !"Approved".equalsIgnoreCase(reservation.getStatus())
                     || !isActiveReservation(reservation, now)) continue;
-            ParkingSlot slot = findStoredSlot(reservation.getSlotNumber());
+            ParkingSlot slot = findStoredSlot(targetSlots, reservation.getSlotNumber());
             if (slot == null) continue;
             if (reservation.getRequesterRole() == UserType.VISITOR) {
                 slot.setAssignedVisitorId(reservation.getRequesterId());
@@ -226,9 +254,9 @@ public class ParkingService {
             slot.setAssignedReservationId(reservation.getReservationId());
             slot.updateAvailability(false);
         }
-        for (ParkingRecord record : records) {
+        for (ParkingRecord record : targetRecords) {
             if (record.getExitTime() != null) continue;
-            ParkingSlot slot = findStoredSlot(record.getSlotNumber());
+            ParkingSlot slot = findStoredSlot(targetSlots, record.getSlotNumber());
             if (slot == null) continue;
             if (record.getUserType() == UserType.STUDENT) {
                 slot.setAssignedStudentId(record.getHolderId());
@@ -243,7 +271,7 @@ public class ParkingService {
     }
 
     private void restoreCurrentUserParkingState(AccountRepository.AccountRecord account) {
-        for (ParkingRecord record : records) {
+        for (ParkingRecord record : parkingState.records) {
             if (record.getExitTime() != null || !account.getUserId().equals(record.getVisitorId())) continue;
             if (account.getUserType() == UserType.STUDENT) {
                 Student student = students.get(account.getUsername().toLowerCase(Locale.ROOT));
@@ -255,7 +283,7 @@ public class ParkingService {
         }
     }
 
-    public UserAccount login(String name, String password, UserType expectedType) {
+    public synchronized UserAccount login(String name, String password, UserType expectedType) {
         return authenticate(name, password, expectedType);
     }
 
@@ -263,7 +291,7 @@ public class ParkingService {
      * Logs in a user and automatically identifies their role from the registered account.
      * No user-type selection is required -- the account already carries the UserType.
      */
-    public UserAccount login(String name, String password) {
+    public synchronized UserAccount login(String name, String password) {
         return authenticate(name, password, null);
     }
 
@@ -284,11 +312,13 @@ public class ParkingService {
         }
         if (account.getUserType() == UserType.STUDENT || account.getUserType() == UserType.SCHOOL_PERSONNEL) {
             if ("PENDING".equalsIgnoreCase(account.getRegistrationStatus())) {
-                lastLoginMessage = "Your " + account.getUserType().getLabel() + " registration is awaiting Parking Administrator approval.";
+                lastLoginMessage = "Your " + account.getUserType().getLabel()
+                        + " account is pending Parking Administrator approval. You cannot log in until it is approved.";
                 return null;
             }
             if ("REJECTED".equalsIgnoreCase(account.getRegistrationStatus())) {
-                lastLoginMessage = "Your " + account.getUserType().getLabel() + " registration was rejected. Administrator reason: "
+                lastLoginMessage = "Your " + account.getUserType().getLabel()
+                        + " account was rejected. Administrator reason: "
                         + account.getRegistrationRejectionReason();
                 return null;
             }
@@ -323,16 +353,18 @@ public class ParkingService {
             vehicleReminders.clear();
             vehicleReminders.addAll(accountRepository.findAllVehicleReminders());
         } else if (record.getUserType() == UserType.VISITOR) {
-            reservations.removeIf(reservation -> record.getUserId().equals(reservation.getRequesterId()));
-            reservations.addAll(accountRepository.findReservationsForRequester(record.getUserId()));
+            parkingState.reservations.removeIf(
+                    reservation -> record.getUserId().equals(reservation.getRequesterId()));
+            parkingState.reservations.addAll(
+                    accountRepository.findReservationsForRequester(record.getUserId()));
         }
         restoreCurrentUserParkingState(record);
         restoreCurrentUserReservationState(record);
     }
 
     private void replaceReservationsForRequester(String requesterId, List<Reservation> persistedReservations) {
-        reservations.removeIf(reservation -> requesterId.equals(reservation.getRequesterId()));
-        reservations.addAll(persistedReservations);
+        parkingState.reservations.removeIf(reservation -> requesterId.equals(reservation.getRequesterId()));
+        parkingState.reservations.addAll(persistedReservations);
     }
 
     private void restoreCurrentUserReservationState(AccountRepository.AccountRecord account) {
@@ -341,7 +373,7 @@ public class ParkingService {
         if (personnel == null) return;
         personnel.clearReservedSlot();
         LocalDateTime now = LocalDateTime.now();
-        for (Reservation reservation : reservations) {
+        for (Reservation reservation : parkingState.reservations) {
             if (account.getUserId().equals(reservation.getRequesterId())
                     && reservation.getRequesterRole() == UserType.SCHOOL_PERSONNEL
                     && "Approved".equalsIgnoreCase(reservation.getStatus())
@@ -463,27 +495,24 @@ public class ParkingService {
         return "OK";
     }
 
-    /** Public Visitor signup and pending reservation are created as one validated operation. */
-    public String submitVisitorRegistration(String fullName, String username, String password, String vehicleType,
-                                            String plateNumber, String purpose, String requestedDateText) {
+    /** Public Visitor signup creates an account; reservation requests remain a separate workflow. */
+    public String submitVisitorRegistration(String fullName, String contactInformation,
+                                            String username, String password) {
         if (currentUser != null) return "Log out before creating a public Visitor account.";
-        if (isBlank(fullName) || isBlank(username) || isBlank(password) || isBlank(vehicleType)
-                || isBlank(plateNumber) || isBlank(purpose) || isBlank(requestedDateText)) return "Complete all required Visitor and reservation fields.";
-        LocalDate date;
-        try { date = LocalDate.parse(requestedDateText.trim()); }
-        catch (java.time.DateTimeException ex) { return "Enter the reservation date as yyyy-MM-dd."; }
-        if (date.isBefore(LocalDate.now())) return "The reservation date must be today or a future date.";
-        String type = vehicleType.trim();
-        if (!List.of("Car", "Sedan", "SUV", "Van", "Motorcycle").contains(type)) return "Choose a supported vehicle type.";
+        if (isBlank(fullName) || isBlank(contactInformation) || isBlank(username) || isBlank(password)) {
+            return "Complete all required Visitor account fields.";
+        }
         String name = fullName.trim();
+        String cleanContactInformation = contactInformation.trim();
+        if (cleanContactInformation.length() > 500) {
+            return "Contact information must be 500 characters or fewer.";
+        }
         String cleanUsername = username.trim();
-        String normalizedPlate = plateNumber.trim().toUpperCase(Locale.ROOT);
         String accountId = AccountRepository.newId("VIS-");
-        String reservationId = AccountRepository.newId("RES-");
         try {
             if (accountRepository.usernameExists(cleanUsername)) return "That username already exists.";
             accountRepository.createVisitorRegistration(accountId, cleanUsername, PasswordHasher.hash(password),
-                    name, type, normalizedPlate, purpose.trim(), date, reservationId);
+                    name, cleanContactInformation);
         } catch (SQLException ex) {
             DatabaseException databaseError = new DatabaseException("Unable to save the Visitor registration.", ex);
             if (databaseError.isDuplicateKey()) return "That username already exists.";
@@ -491,11 +520,8 @@ public class ParkingService {
         }
         String key = cleanUsername.toLowerCase(Locale.ROOT);
         accounts.put(key, new UserAccount(accountId, cleanUsername, password, UserType.VISITOR,
-                "Visitor", name, "", ""));
+                cleanContactInformation, name, "", ""));
         visitors.put(key, new Visitor(accountId, name, password));
-        reservations.add(new Reservation(reservationId, accountId, name, UserType.VISITOR,
-                null, null, null, "Pending", null, normalizedPlate, type,
-                purpose.trim(), date));
         return "OK";
     }
 
@@ -582,11 +608,11 @@ public class ParkingService {
         }
     }
 
-    public void logout() {
+    public synchronized void logout() {
         this.currentUser = null;
     }
 
-    public UserAccount getCurrentUser() {
+    public synchronized UserAccount getCurrentUser() {
         return currentUser;
     }
 
@@ -642,7 +668,7 @@ public class ParkingService {
         }
     }
 
-    public List<ParkingSlot> getAllSlots() {
+    public synchronized List<ParkingSlot> getAllSlots() {
         if (currentUser == null) return Collections.emptyList();
         return getSlotsForUser(currentUser.getUserType());
     }
@@ -654,13 +680,13 @@ public class ParkingService {
      * - Visitors: only Visitor zone slots (V-01)
      * - Parking Administrators: all parking slots
      */
-    public List<ParkingSlot> getSlotsForUser(UserType role) {
+    public synchronized List<ParkingSlot> getSlotsForUser(UserType role) {
         processVisitorNoShows();
         if (role == null || currentUser == null) {
             return Collections.emptyList();
         }
         if (currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR) {
-            if (role == UserType.PARKING_ADMINISTRATOR) return copySlots(slots);
+            if (role == UserType.PARKING_ADMINISTRATOR) return copySlots(parkingState.slots);
         } else if (role != currentUser.getUserType()) {
             return Collections.emptyList();
         }
@@ -677,7 +703,7 @@ public class ParkingService {
         }
 
         List<ParkingSlot> filtered = new ArrayList<>();
-        for (ParkingSlot s : slots) {
+        for (ParkingSlot s : parkingState.slots) {
             if (zone != null && zone.equalsIgnoreCase(s.getZoneType())) {
                 filtered.add(s);
             }
@@ -686,12 +712,12 @@ public class ParkingService {
     }
 
     /** Administrator-only view of a single parking zone. */
-    public List<ParkingSlot> getSlotsForAdministratorZone(String zoneType) {
+    public synchronized List<ParkingSlot> getSlotsForAdministratorZone(String zoneType) {
         if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return Collections.emptyList();
         String normalizedZone = normalizeZoneType(zoneType);
         if (normalizedZone == null) return Collections.emptyList();
         List<ParkingSlot> filtered = new ArrayList<>();
-        for (ParkingSlot slot : slots) {
+        for (ParkingSlot slot : parkingState.slots) {
             if (normalizedZone.equalsIgnoreCase(slot.getZoneType())) filtered.add(slot);
         }
         return copySlots(filtered);
@@ -719,14 +745,14 @@ public class ParkingService {
     }
 
     /** Aggregate-only capacity data for dashboard cards. */
-    public SlotSummary getSlotSummary(UserType role) {
+    public synchronized SlotSummary getSlotSummary(UserType role) {
         processVisitorNoShows();
         if (role == null || currentUser == null
                 || (currentUser.getUserType() != UserType.PARKING_ADMINISTRATOR && role != currentUser.getUserType())) {
             return new SlotSummary(0, 0, 0, 0);
         }
         int total = 0, available = 0, occupied = 0, reserved = 0;
-        for (ParkingSlot slot : slots) {
+        for (ParkingSlot slot : parkingState.slots) {
             String zone = zoneForRole(role);
             if (zone != null && !zone.equalsIgnoreCase(slot.getZoneType())) continue;
             total++;
@@ -742,7 +768,7 @@ public class ParkingService {
         if (!slot.isActive()) return SlotStatus.OCCUPIED;
         LocalDateTime now = LocalDateTime.now();
         if (hasActiveParkingRecordForSlot(slot.getSlotNumber())) return SlotStatus.OCCUPIED;
-        for (Reservation reservation : reservations) {
+        for (Reservation reservation : parkingState.reservations) {
             if (reservation.getSlotNumber() != null
                     && reservation.getSlotNumber().equalsIgnoreCase(slot.getSlotNumber())
                     && isActiveReservation(reservation, now)) {
@@ -756,7 +782,7 @@ public class ParkingService {
         return SlotStatus.AVAILABLE;
     }
 
-    public SlotStatus classifySlot(ParkingSlot slot) {
+    public synchronized SlotStatus classifySlot(ParkingSlot slot) {
         if (slot == null) {
             return SlotStatus.OCCUPIED;
         }
@@ -766,7 +792,7 @@ public class ParkingService {
     }
 
     /** Current capacity warnings by role zone and compatible vehicle class. */
-    public List<String> getZoneAvailabilityWarnings() {
+    public synchronized List<String> getZoneAvailabilityWarnings() {
         if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return Collections.emptyList();
         processVisitorNoShows();
         List<String> warnings = new ArrayList<>();
@@ -775,7 +801,7 @@ public class ParkingService {
         for (String[] zone : zones) {
             for (String[] category : categories) {
                 boolean available = false;
-                for (ParkingSlot slot : slots) {
+                for (ParkingSlot slot : parkingState.slots) {
                     if (zone[0].equalsIgnoreCase(slot.getZoneType())
                             && category[0].equals(slotCategory(slot))
                             && classifyStoredSlot(slot) == SlotStatus.AVAILABLE) {
@@ -790,10 +816,10 @@ public class ParkingService {
     }
 
     /** Names are reported for review only; this method never renames or removes a slot. */
-    public List<String> getSlotNamingIssues() {
+    public synchronized List<String> getSlotNamingIssues() {
         if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return Collections.emptyList();
         List<String> issues = new ArrayList<>();
-        for (ParkingSlot slot : slots) {
+        for (ParkingSlot slot : parkingState.slots) {
             String issue = slotNameValidationError(slot.getSlotNumber(), slot.getZoneType());
             if (issue != null) issues.add(slot.getSlotNumber() + " in " + slot.getZoneType() + " Zone: " + issue);
         }
@@ -813,7 +839,7 @@ public class ParkingService {
      * Available first, then Occupied, then Reserved. Within each status
      * group, slots are arranged in ascending slot number order.
      */
-    public List<ParkingSlot> getSlotsSortedByStatus(UserType role) {
+    public synchronized List<ParkingSlot> getSlotsSortedByStatus(UserType role) {
         List<ParkingSlot> filtered = new ArrayList<>(getSlotsForUser(role));
         filtered.sort((a, b) -> {
             int orderA = statusOrder(classifySlot(a));
@@ -826,15 +852,25 @@ public class ParkingService {
         return filtered;
     }
 
-    public ParkingSlot findSlot(String slotNumber) {
+    public synchronized ParkingSlot findSlot(String slotNumber) {
         if (isBlank(slotNumber) || currentUser == null) return null;
         ParkingSlot slot = findStoredSlot(slotNumber);
         return canAccessSlot(slot) ? slot.copy() : null;
     }
 
+    private static ParkingSlot findStoredSlot(List<ParkingSlot> source, String slotNumber) {
+        if (slotNumber == null || slotNumber.trim().isEmpty()) return null;
+        for (ParkingSlot slot : source) {
+            if (slot.getSlotNumber().equalsIgnoreCase(slotNumber.trim())) {
+                return slot;
+            }
+        }
+        return null;
+    }
+
     private ParkingSlot findStoredSlot(String slotNumber) {
         if (isBlank(slotNumber)) return null;
-        for (ParkingSlot s : slots) {
+        for (ParkingSlot s : parkingState.slots) {
             if (s.getSlotNumber().equalsIgnoreCase(slotNumber.trim())) {
                 return s;
             }
@@ -874,7 +910,7 @@ public class ParkingService {
         return currentUser != null && currentUser.getUserType() == role;
     }
 
-    public String getAssignedSlotForCurrentUser() {
+    public synchronized String getAssignedSlotForCurrentUser() {
         if (currentUser == null) return null;
         String key = currentUser.getName().toLowerCase();
         if (currentUser.getUserType() == UserType.STUDENT) {
@@ -890,11 +926,11 @@ public class ParkingService {
     }
 
     /** Compatibility overload retained for callers that have not yet supplied a vehicle. */
-    public String selectSlotForStudent(String slotNumber) {
+    public synchronized String selectSlotForStudent(String slotNumber) {
         return selectSlotForStudent(slotNumber, null);
     }
 
-    public String selectSlotForStudent(String slotNumber, String vehicleId) {
+    public synchronized String selectSlotForStudent(String slotNumber, String vehicleId) {
         if (currentUser == null || currentUser.getUserType() != UserType.STUDENT) {
             return "Only Students can select slots for immediate use.";
         }
@@ -920,16 +956,16 @@ public class ParkingService {
         st.setAssignedSlotNumber(slot.getSlotNumber());
         slot.updateAvailability(false);
         slot.setAssignedStudentId(st.getStudentId());
-        records.add(record);
+        parkingState.records.add(record);
         return "OK";
     }
 
     /** Compatibility overload retained for callers that have not yet supplied a vehicle. */
-    public String selectSlotForPersonnel(String slotNumber) {
+    public synchronized String selectSlotForPersonnel(String slotNumber) {
         return selectSlotForPersonnel(slotNumber, null);
     }
 
-    public String selectSlotForPersonnel(String slotNumber, String vehicleId) {
+    public synchronized String selectSlotForPersonnel(String slotNumber, String vehicleId) {
         if (currentUser == null || currentUser.getUserType() != UserType.SCHOOL_PERSONNEL) {
             return "Only School Personnel can select slots for immediate use.";
         }
@@ -955,7 +991,7 @@ public class ParkingService {
         sp.setAssignedSlotNumber(slot.getSlotNumber());
         slot.updateAvailability(false);
         slot.setAssignedPersonnelId(sp.getPersonnelId());
-        records.add(record);
+        parkingState.records.add(record);
         return "OK";
     }
 
@@ -1059,11 +1095,12 @@ public class ParkingService {
     }
 
     /** Legacy entry point retained; Personnel must also identify the registered vehicle being reserved. */
-    public String requestReservation(String slotNumber, String startDateTime, String endDateTime) {
+    public synchronized String requestReservation(String slotNumber, String startDateTime, String endDateTime) {
         return requestReservation(slotNumber, startDateTime, endDateTime, null);
     }
 
-    public String requestReservation(String slotNumber, String startDateTime, String endDateTime, String vehicleId) {
+    public synchronized String requestReservation(String slotNumber, String startDateTime,
+                                                  String endDateTime, String vehicleId) {
         if (currentUser == null) return "Not logged in.";
         UserType role = currentUser.getUserType();
         if (role == UserType.VISITOR) {
@@ -1122,13 +1159,13 @@ public class ParkingService {
         } catch (SQLException ex) {
             throw new DatabaseException("Unable to save the School Personnel reservation.", ex);
         }
-        reservations.add(res);
+        parkingState.reservations.add(res);
         return "OK";
     }
 
     /** Visitor requests contain no chosen slot or arrival/departure time; the Administrator assigns both later. */
-    public String submitVisitorReservation(String fullName, String plateNumber, String vehicleType,
-                                           String visitPurpose, String requestedDateText) {
+    public synchronized String submitVisitorReservation(String fullName, String plateNumber, String vehicleType,
+                                                        String visitPurpose, String requestedDateText) {
         if (!isCurrentUser(UserType.VISITOR)) return currentUser == null
                 ? "Not logged in." : "Only Visitors can submit Visitor reservation requests.";
         if (isBlank(fullName) || isBlank(plateNumber) || isBlank(vehicleType)
@@ -1173,12 +1210,12 @@ public class ParkingService {
         Reservation reservation = new Reservation(reservationId, currentUser.getUserId(),
                 fullName.trim(), UserType.VISITOR, null, null, null, "Pending", null,
                 cleanPlate, normalizedType, visitPurpose.trim(), requestedDate);
-        reservations.add(reservation);
+        parkingState.reservations.add(reservation);
         return "OK";
     }
 
     private Reservation findActiveVisitorReservationInMemory(String requesterId) {
-        for (Reservation reservation : reservations) {
+        for (Reservation reservation : parkingState.reservations) {
             if (requesterId.equals(reservation.getRequesterId())
                     && reservation.getRequesterRole() == UserType.VISITOR
                     && isActiveVisitorReservation(reservation)) return reservation;
@@ -1188,8 +1225,9 @@ public class ParkingService {
 
     private List<Reservation> reloadPersistedVisitorReservations(String requesterId) throws SQLException {
         List<Reservation> persisted = accountRepository.findReservationsForRequester(requesterId);
-        reservations.removeIf(reservation -> requesterId.equals(reservation.getRequesterId()));
-        reservations.addAll(persisted);
+        parkingState.reservations.removeIf(
+                reservation -> requesterId.equals(reservation.getRequesterId()));
+        parkingState.reservations.addAll(persisted);
         return persisted;
     }
 
@@ -1208,11 +1246,11 @@ public class ParkingService {
     }
 
     /** Administrator-only list of currently available Visitor-zone slots for assignment. */
-    public List<ParkingSlot> getAvailableVisitorSlots() {
+    public synchronized List<ParkingSlot> getAvailableVisitorSlots() {
         if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return Collections.emptyList();
         processVisitorNoShows();
         List<ParkingSlot> available = new ArrayList<>();
-        for (ParkingSlot slot : slots) {
+        for (ParkingSlot slot : parkingState.slots) {
             if ("Visitor".equalsIgnoreCase(slot.getZoneType())
                     && classifyStoredSlot(slot) == SlotStatus.AVAILABLE) {
                 available.add(slot.copy());
@@ -1221,12 +1259,12 @@ public class ParkingService {
         return Collections.unmodifiableList(available);
     }
 
-    public int getPendingVisitorReservationCount() {
+    public synchronized int getPendingVisitorReservationCount() {
         if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return 0;
         reloadPersistedReservationsForAdministrator();
         processVisitorNoShows();
         int count = 0;
-        for (Reservation reservation : reservations) {
+        for (Reservation reservation : parkingState.reservations) {
             if (reservation.getRequesterRole() == UserType.VISITOR
                     && "Pending".equalsIgnoreCase(reservation.getStatus())) count++;
         }
@@ -1234,8 +1272,8 @@ public class ParkingService {
     }
 
     /** Assigns an available Visitor slot and Administrator-selected times before approving the request. */
-    public String assignAndApproveVisitorReservation(String reservationId, String slotNumber,
-                                                      String startTime, String endTime) {
+    public synchronized String assignAndApproveVisitorReservation(String reservationId, String slotNumber,
+                                                                  String startTime, String endTime) {
         if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return "Only Administrators can assign and approve Visitor reservations.";
         Reservation reservation = findReservation(reservationId);
         if (reservation == null) return "Reservation not found.";
@@ -1261,7 +1299,10 @@ public class ParkingService {
         approvedReservation.assignSlotAndTime(slot.getSlotNumber(), startDateTime, endDateTime);
         approvedReservation.approve();
         try {
-            accountRepository.updateVisitorReservation(approvedReservation, slot);
+            if (!accountRepository.updateVisitorReservation(approvedReservation, slot)) {
+                refreshVisitorReservationState(reservation.getRequesterId());
+                return "Reservation changed before approval; its current state was refreshed.";
+            }
         } catch (SQLException ex) {
             throw new DatabaseException("Unable to approve the Visitor reservation.", ex);
         }
@@ -1289,7 +1330,7 @@ public class ParkingService {
         LocalDateTime end = parseReservationDateTime(endDateTime);
         if (start == null || end == null) return "Invalid reservation date or time.";
         Reservation candidate = findReservation(exceptReservationId);
-        for (Reservation existing : reservations) {
+        for (Reservation existing : parkingState.reservations) {
             if (existing.getReservationId().equalsIgnoreCase(exceptReservationId)
                     || !isActiveReservation(existing, LocalDateTime.now())) continue;
             LocalDateTime existingStart = parseReservationDateTime(existing.getStartDateTime());
@@ -1307,7 +1348,7 @@ public class ParkingService {
 
     private Reservation findReservation(String reservationId) {
         if (isBlank(reservationId)) return null;
-        for (Reservation reservation : reservations) {
+        for (Reservation reservation : parkingState.reservations) {
             if (reservation.getReservationId().equalsIgnoreCase(reservationId.trim())) return reservation;
         }
         return null;
@@ -1342,7 +1383,7 @@ public class ParkingService {
         String requesterId = currentUser.getUserId();
         LocalDateTime now = LocalDateTime.now();
 
-        for (Reservation existing : reservations) {
+        for (Reservation existing : parkingState.reservations) {
             if (!isActiveReservation(existing, now)) continue;
             if (existing.getSlotNumber() == null) continue;
 
@@ -1368,7 +1409,7 @@ public class ParkingService {
         }
 
         if (currentUser.getUserType() == UserType.SCHOOL_PERSONNEL) {
-            for (Reservation existing : reservations) {
+            for (Reservation existing : parkingState.reservations) {
                 if (isActiveReservation(existing, now) && requesterId.equals(existing.getRequesterId())) {
                     return "You already have an active reservation (" + existing.getReservationId()
                             + ") for slot " + existing.getSlotNumber()
@@ -1385,7 +1426,7 @@ public class ParkingService {
         if (tStart == null || tEnd == null) {
             return "Reservation has an invalid date/time. Reject it instead.";
         }
-        for (Reservation other : reservations) {
+        for (Reservation other : parkingState.reservations) {
             if (other == target || !"Approved".equalsIgnoreCase(other.getStatus())) continue;
             if (other.getSlotNumber() == null) continue;
 
@@ -1409,7 +1450,7 @@ public class ParkingService {
     private String validatePersonnelApprovalLimit(Reservation target) {
         if (target.getRequesterRole() != UserType.SCHOOL_PERSONNEL) return null;
         LocalDateTime now = LocalDateTime.now();
-        for (Reservation other : reservations) {
+        for (Reservation other : parkingState.reservations) {
             if (other == target) continue;
             if (isActiveReservation(other, now) && target.getRequesterId().equals(other.getRequesterId())) {
                 return "You already have an active reservation (" + other.getReservationId()
@@ -1420,7 +1461,7 @@ public class ParkingService {
         return null;
     }
 
-    private boolean isActiveReservation(Reservation r, LocalDateTime now) {
+    private static boolean isActiveReservation(Reservation r, LocalDateTime now) {
         if ("Arrived".equalsIgnoreCase(r.getStatus())) return true;
         boolean active = "Pending".equalsIgnoreCase(r.getStatus()) || "Approved".equalsIgnoreCase(r.getStatus());
         if (!active) return false;
@@ -1432,7 +1473,7 @@ public class ParkingService {
         return aStart.isBefore(bEnd) && bStart.isBefore(aEnd);
     }
 
-    private LocalDateTime parseReservationDateTime(String text) {
+    private static LocalDateTime parseReservationDateTime(String text) {
         if (isBlank(text)) return null;
         try {
             return LocalDateTime.parse(text.trim(), RESERVATION_FORMAT);
@@ -1441,7 +1482,7 @@ public class ParkingService {
         }
     }
 
-    public List<Reservation> getReservations() {
+    public synchronized List<Reservation> getReservations() {
         processVisitorNoShows();
         if (currentUser == null) return Collections.emptyList();
         if (currentUser.getUserType() == UserType.VISITOR) {
@@ -1469,7 +1510,7 @@ public class ParkingService {
                 if (personnel != null) {
                     personnel.clearReservedSlot();
                     LocalDateTime now = LocalDateTime.now();
-                    for (Reservation reservation : reservations) {
+                    for (Reservation reservation : parkingState.reservations) {
                         if (currentUser.getUserId().equals(reservation.getRequesterId())
                                 && "Approved".equalsIgnoreCase(reservation.getStatus())
                                 && isActiveReservation(reservation, now)) {
@@ -1481,7 +1522,7 @@ public class ParkingService {
             }
         }
         List<Reservation> visible = new ArrayList<>();
-        for (Reservation reservation : reservations) {
+        for (Reservation reservation : parkingState.reservations) {
             if (currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR
                     || currentUser.getUserId().equals(reservation.getRequesterId())) {
                 visible.add(reservation.copy());
@@ -1493,20 +1534,88 @@ public class ParkingService {
     private void reloadPersistedReservationsForAdministrator() {
         try {
             for (Reservation reservation : accountRepository.findAllReservations()) {
-                reservations.removeIf(existing ->
+                parkingState.reservations.removeIf(existing ->
                         existing.getReservationId().equals(reservation.getReservationId()));
-                reservations.add(reservation);
+                parkingState.reservations.add(reservation);
             }
         } catch (SQLException ex) {
             throw new DatabaseException("Unable to load reservations from the Parking-ka-BOSS database.", ex);
         }
     }
 
-    public String approveReservation(String reservationId) {
+    synchronized void refreshVisitorReservationState(String requesterId) {
+        try {
+            AccountRepository.ParkingStateSnapshot snapshot = parkingStateSnapshotLoader.load();
+            ParkingState refreshedState = buildParkingState(snapshot);
+            reconcileCachedUserParkingState(refreshedState);
+            parkingState = refreshedState;
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to refresh the Visitor reservation state.", ex);
+        }
+    }
+
+    static ParkingState buildParkingState(AccountRepository.ParkingStateSnapshot snapshot) {
+        List<ParkingSlot> refreshedSlots = snapshot.getSlots();
+        List<Reservation> refreshedReservations = snapshot.getReservations();
+        List<ParkingRecord> refreshedRecords = snapshot.getRecords();
+        restorePersistedSlotState(refreshedSlots, refreshedReservations, refreshedRecords);
+        return new ParkingState(refreshedSlots, refreshedReservations, refreshedRecords);
+    }
+
+    synchronized ParkingState copyParkingState() {
+        List<ParkingSlot> slots = new ArrayList<>();
+        for (ParkingSlot slot : parkingState.slots) slots.add(slot.copy());
+        List<Reservation> reservations = new ArrayList<>();
+        for (Reservation reservation : parkingState.reservations) reservations.add(reservation.copy());
+        List<ParkingRecord> records = new ArrayList<>();
+        for (ParkingRecord record : parkingState.records) records.add(record.copy());
+        return new ParkingState(slots, reservations, records);
+    }
+
+    private void reconcileCachedUserParkingState(ParkingState refreshedState) {
+        if (currentUser == null) return;
+        String username = currentUser.getName().toLowerCase(Locale.ROOT);
+        if (currentUser.getUserType() == UserType.STUDENT) {
+            Student student = students.get(username);
+            if (student == null) return;
+            String assignedSlot = null;
+            for (ParkingRecord record : refreshedState.records) {
+                if (record.getExitTime() == null && currentUser.getUserId().equals(record.getVisitorId())) {
+                    assignedSlot = record.getSlotNumber();
+                }
+            }
+            student.setAssignedSlotNumber(assignedSlot);
+        } else if (currentUser.getUserType() == UserType.SCHOOL_PERSONNEL) {
+            SchoolPersonnel personnel = personnelMap.get(username);
+            if (personnel == null) return;
+            String assignedSlot = null;
+            String reservedSlot = null;
+            LocalDateTime now = LocalDateTime.now();
+            for (ParkingRecord record : refreshedState.records) {
+                if (record.getExitTime() == null && currentUser.getUserId().equals(record.getVisitorId())) {
+                    assignedSlot = record.getSlotNumber();
+                }
+            }
+            for (Reservation reservation : refreshedState.reservations) {
+                if (currentUser.getUserId().equals(reservation.getRequesterId())
+                        && reservation.getRequesterRole() == UserType.SCHOOL_PERSONNEL
+                        && "Approved".equalsIgnoreCase(reservation.getStatus())
+                        && isActiveReservation(reservation, now)) {
+                    reservedSlot = reservation.getSlotNumber();
+                    break;
+                }
+            }
+            personnel.setAssignedSlotNumber(assignedSlot);
+            personnel.clearReservedSlot();
+            if (reservedSlot != null) personnel.reservedSlot(reservedSlot);
+        }
+    }
+
+    public synchronized String approveReservation(String reservationId) {
         if (currentUser == null || currentUser.getUserType() != UserType.PARKING_ADMINISTRATOR) {
             return "Only Parking Administrators can approve reservations.";
         }
-        for (Reservation r : reservations) {
+        for (Reservation r : parkingState.reservations) {
             if (r.getReservationId().equalsIgnoreCase(reservationId)) {
                 if (!"Pending".equalsIgnoreCase(r.getStatus())) {
                     return "Reservation is already " + r.getStatus() + ".";
@@ -1569,16 +1678,16 @@ public class ParkingService {
         return "Reservation ID not found.";
     }
 
-    public String rejectReservation(String reservationId) {
+    public synchronized String rejectReservation(String reservationId) {
         return rejectReservation(reservationId, "");
     }
 
-    public String rejectReservation(String reservationId, String reason) {
+    public synchronized String rejectReservation(String reservationId, String reason) {
         if (currentUser == null || currentUser.getUserType() != UserType.PARKING_ADMINISTRATOR) {
             return "Only Parking Administrators can reject reservations.";
         }
         if (isBlank(reason)) return "A rejection reason is required.";
-        for (Reservation r : reservations) {
+        for (Reservation r : parkingState.reservations) {
             if (r.getReservationId().equalsIgnoreCase(reservationId)) {
                 if (!"Pending".equalsIgnoreCase(r.getStatus())) {
                     return "Reservation is already " + r.getStatus() + ".";
@@ -1587,7 +1696,10 @@ public class ParkingService {
                     Reservation rejectedReservation = r.copy();
                     rejectedReservation.reject(reason);
                     try {
-                        accountRepository.updateVisitorReservation(rejectedReservation);
+                        if (!accountRepository.updateVisitorReservation(rejectedReservation, "Pending")) {
+                            refreshVisitorReservationState(r.getRequesterId());
+                            return "Reservation changed before rejection; its current state was refreshed.";
+                        }
                     } catch (SQLException ex) {
                         throw new DatabaseException("Unable to reject the Visitor reservation.", ex);
                     }
@@ -1609,7 +1721,7 @@ public class ParkingService {
         return "Reservation ID not found.";
     }
 
-    public String markVisitorArrived(String reservationId) {
+    public synchronized String markVisitorArrived(String reservationId) {
         if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return "Only Administrators can mark a Visitor as arrived.";
         reloadPersistedReservationsForAdministrator();
         Reservation reservation = findReservation(reservationId);
@@ -1621,8 +1733,7 @@ public class ParkingService {
         if (hasActiveParkingRecordForSlot(slot.getSlotNumber())) {
             return "The assigned slot already has an active parking record.";
         }
-        if (!restoreVisitorSlotAssignment(slot, reservation)
-                || !isSlotHeldByReservation(slot, reservation) || slot.checkAvailability()) {
+        if (!isSlotHeldByReservation(slot, reservation) || slot.checkAvailability()) {
             return "The assigned slot is no longer reserved by this reservation.";
         }
         LocalDateTime now = LocalDateTime.now();
@@ -1633,21 +1744,27 @@ public class ParkingService {
                 reservation.getReservationId(), slot.getSlotNumber(), reservation.getPlateNumber(),
                 now, null, true, UserType.VISITOR);
         try {
-            accountRepository.recordVisitorArrival(arrivedReservation, record);
+            if (!accountRepository.recordVisitorArrival(arrivedReservation, record)) {
+                refreshVisitorReservationState(reservation.getRequesterId());
+                return "Reservation changed before arrival; its current state was refreshed.";
+            }
         } catch (SQLException ex) {
             throw new DatabaseException("Unable to record the Visitor arrival.", ex);
         }
         reservation.markArrived(now);
-        records.add(record);
+        parkingState.records.add(record);
         return "OK";
     }
 
-    public String markVisitorDeparted(String reservationId) {
+    public synchronized String markVisitorDeparted(String reservationId) {
         if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return "Only Administrators can mark a Visitor as departed.";
         Reservation reservation = findReservation(reservationId);
         if (reservation == null) return "Reservation not found.";
         if (reservation.getRequesterRole() != UserType.VISITOR) return "Departure processing is only for Visitor reservations.";
-        if (!"Arrived".equalsIgnoreCase(reservation.getStatus())) return "Only an arrived Visitor can be marked departed.";
+        if (!"Arrived".equalsIgnoreCase(reservation.getStatus())) {
+            refreshVisitorReservationState(reservation.getRequesterId());
+            return "Only an arrived Visitor can be marked departed.";
+        }
         ParkingSlot slot = findStoredSlot(reservation.getSlotNumber());
         if (!isSlotHeldByReservation(slot, reservation) || slot.checkAvailability()) {
             return "The assigned slot is no longer occupied by this reservation.";
@@ -1661,7 +1778,10 @@ public class ParkingService {
         Reservation departedReservation = reservation.copy();
         departedReservation.markDeparted(now);
         try {
-            accountRepository.recordVisitorDeparture(departedReservation, activeRecord.getRecordId(), now);
+            if (!accountRepository.recordVisitorDeparture(departedReservation, activeRecord.getRecordId(), now)) {
+                refreshVisitorReservationState(reservation.getRequesterId());
+                return "Reservation changed before departure; its current state was refreshed.";
+            }
         } catch (SQLException ex) {
             throw new DatabaseException("Unable to record the Visitor departure.", ex);
         }
@@ -1673,13 +1793,13 @@ public class ParkingService {
     }
 
     /** System maintenance operation, called by the dashboard timer and reservation reads. */
-    public int processVisitorNoShows() {
+    public synchronized int processVisitorNoShows() {
         return processVisitorNoShowsAt(LocalDateTime.now());
     }
 
     private int processVisitorNoShowsAt(LocalDateTime now) {
         int processed = 0;
-        for (Reservation reservation : reservations) {
+        for (Reservation reservation : new ArrayList<>(parkingState.reservations)) {
             if (reservation.getRequesterRole() != UserType.VISITOR
                     || !"Approved".equalsIgnoreCase(reservation.getStatus())) continue;
             LocalDateTime start = parseReservationDateTime(reservation.getStartDateTime());
@@ -1693,7 +1813,10 @@ public class ParkingService {
             Reservation noShowReservation = reservation.copy();
             noShowReservation.markNoShow(now);
             try {
-                accountRepository.updateVisitorReservation(noShowReservation);
+                if (!accountRepository.updateVisitorReservation(noShowReservation, "Approved")) {
+                    refreshVisitorReservationState(reservation.getRequesterId());
+                    break;
+                }
             } catch (SQLException ex) {
                 throw new DatabaseException("Unable to record the Visitor no-show.", ex);
             }
@@ -1713,27 +1836,11 @@ public class ParkingService {
                 && reservation.getRequesterId().equals(slot.getAssignedVisitorId());
     }
 
-    private boolean restoreVisitorSlotAssignment(ParkingSlot slot, Reservation reservation) {
-        if (slot == null || reservation == null
-                || reservation.getRequesterRole() != UserType.VISITOR
-                || !"Approved".equalsIgnoreCase(reservation.getStatus())
-                || !"Visitor".equalsIgnoreCase(slot.getZoneType())
-                || reservation.getSlotNumber() == null
-                || !reservation.getSlotNumber().equalsIgnoreCase(slot.getSlotNumber())
-                || hasOtherOverlappingActiveReservation(reservation, LocalDateTime.now())) {
-            return false;
-        }
-        slot.setAssignedVisitorId(reservation.getRequesterId());
-        slot.setAssignedReservationId(reservation.getReservationId());
-        slot.updateAvailability(false);
-        return true;
-    }
-
     private boolean hasOtherOverlappingActiveReservation(Reservation reservation, LocalDateTime now) {
         LocalDateTime start = parseReservationDateTime(reservation.getStartDateTime());
         LocalDateTime end = parseReservationDateTime(reservation.getEndDateTime());
         if (start == null || end == null) return true;
-        for (Reservation other : reservations) {
+        for (Reservation other : parkingState.reservations) {
             if (other == reservation || other.getSlotNumber() == null
                     || !other.getSlotNumber().equalsIgnoreCase(reservation.getSlotNumber())
                     || !isActiveReservation(other, now)) continue;
@@ -1745,14 +1852,14 @@ public class ParkingService {
     }
 
     private boolean hasActiveParkingRecordForSlot(String slotNumber) {
-        for (ParkingRecord record : records) {
+        for (ParkingRecord record : parkingState.records) {
             if (record.getSlotNumber().equalsIgnoreCase(slotNumber) && record.getExitTime() == null) return true;
         }
         return false;
     }
 
     private boolean hasOtherActiveParkingRecordForSlot(String slotNumber, ParkingRecord exceptRecord) {
-        for (ParkingRecord record : records) {
+        for (ParkingRecord record : parkingState.records) {
             if (record != exceptRecord && record.getSlotNumber().equalsIgnoreCase(slotNumber)
                     && record.getExitTime() == null) return true;
         }
@@ -1760,8 +1867,8 @@ public class ParkingService {
     }
 
     private ParkingRecord findActiveVisitorRecord(Reservation reservation) {
-        for (int i = records.size() - 1; i >= 0; i--) {
-            ParkingRecord record = records.get(i);
+        for (int i = parkingState.records.size() - 1; i >= 0; i--) {
+            ParkingRecord record = parkingState.records.get(i);
             if (record.getSlotNumber().equalsIgnoreCase(reservation.getSlotNumber())
                     && reservation.getRequesterId().equals(record.getVisitorId())
                     && reservation.getReservationId().equals(record.getReservationId())
@@ -1770,7 +1877,7 @@ public class ParkingService {
         return null;
     }
 
-    public String releaseSlot(String slotNumber) {
+    public synchronized String releaseSlot(String slotNumber) {
         if (currentUser == null) return "Not logged in.";
         UserType role = currentUser.getUserType();
         if (role == UserType.VISITOR) {
@@ -1846,8 +1953,8 @@ public class ParkingService {
     }
 
     private ParkingRecord findActiveParkingRecordForRelease(ParkingSlot slot, boolean isAdmin) {
-        for (int i = records.size() - 1; i >= 0; i--) {
-            ParkingRecord record = records.get(i);
+        for (int i = parkingState.records.size() - 1; i >= 0; i--) {
+            ParkingRecord record = parkingState.records.get(i);
             if (!record.getSlotNumber().equalsIgnoreCase(slot.getSlotNumber())
                     || record.getExitTime() != null) continue;
             if (isAdmin || currentUser.getUserId().equals(record.getVisitorId())) return record;
@@ -1858,7 +1965,7 @@ public class ParkingService {
     private List<Reservation> personnelReservationsToEnd(ParkingSlot slot, String requesterId,
                                                          LocalDateTime now) {
         List<Reservation> ended = new ArrayList<>();
-        for (Reservation reservation : reservations) {
+        for (Reservation reservation : parkingState.reservations) {
             if (reservation.getRequesterRole() != UserType.SCHOOL_PERSONNEL
                     || !"Approved".equalsIgnoreCase(reservation.getStatus())
                     || reservation.getSlotNumber() == null
@@ -1881,25 +1988,13 @@ public class ParkingService {
     }
 
     private void endApprovedReservations(ParkingSlot slot, String holderId, LocalDateTime now) {
-        for (Reservation r : reservations) {
+        for (Reservation r : new ArrayList<>(parkingState.reservations)) {
+            if (r.getRequesterRole() == UserType.VISITOR) continue;
             if (!"Approved".equalsIgnoreCase(r.getStatus())) continue;
             if (!r.getSlotNumber().equalsIgnoreCase(slot.getSlotNumber())) continue;
             if (!holderId.equals(r.getRequesterId())) continue;
 
             LocalDateTime start = parseReservationDateTime(r.getStartDateTime());
-            Reservation endedReservation = r.copy();
-            if (start != null && !start.isAfter(now)) {
-                endedReservation.complete();
-            } else {
-                endedReservation.cancel();
-            }
-            if (r.getRequesterRole() == UserType.VISITOR) {
-                try {
-                    accountRepository.updateVisitorReservation(endedReservation);
-                } catch (SQLException ex) {
-                    throw new DatabaseException("Unable to finish the Visitor reservation.", ex);
-                }
-            }
             if (start != null && !start.isAfter(now)) r.complete();
             else r.cancel();
         }
@@ -1939,7 +2034,7 @@ public class ParkingService {
         return null;
     }
 
-    public String getSlotHolderDisplay(ParkingSlot slot) {
+    public synchronized String getSlotHolderDisplay(ParkingSlot slot) {
         if (slot == null || !canAccessZone(slot)) return "-";
         if (slot.getAssignedStudentId() != null) {
             Student st = findStudentById(slot.getAssignedStudentId());
@@ -1959,7 +2054,7 @@ public class ParkingService {
         return "-";
     }
 
-    public String addSlot(String slotNumber, String slotType, String zoneType) {
+    public synchronized String addSlot(String slotNumber, String slotType, String zoneType) {
         if (currentUser == null || currentUser.getUserType() != UserType.PARKING_ADMINISTRATOR) {
             return "Only Parking Administrators can add slots.";
         }
@@ -1994,11 +2089,11 @@ public class ParkingService {
             if (databaseError.isDuplicateKey()) return "Slot " + normalizedSlotNumber + " already exists.";
             throw databaseError;
         }
-        slots.add(slot);
+        parkingState.slots.add(slot);
         return "OK";
     }
 
-    public String updateSlot(String slotNumber, String slotType, String zoneType) {
+    public synchronized String updateSlot(String slotNumber, String slotType, String zoneType) {
         if (currentUser == null || currentUser.getUserType() != UserType.PARKING_ADMINISTRATOR) return "Only Parking Administrators can edit slots.";
         ParkingSlot slot = findStoredSlot(slotNumber);
         if (slot == null) return "Slot not found.";
@@ -2025,7 +2120,7 @@ public class ParkingService {
         return "OK";
     }
 
-    public String deleteSlot(String slotNumber) {
+    public synchronized String deleteSlot(String slotNumber) {
         if (currentUser == null || currentUser.getUserType() != UserType.PARKING_ADMINISTRATOR) return "Only Parking Administrators can delete slots.";
         ParkingSlot slot = findStoredSlot(slotNumber);
         if (slot == null) return "Slot not found.";
@@ -2037,7 +2132,7 @@ public class ParkingService {
         } catch (java.sql.SQLException ex) {
             throw new DatabaseException("Unable to delete the parking slot.", ex);
         }
-        slots.remove(slot);
+        parkingState.slots.remove(slot);
         return "OK";
     }
 
@@ -2048,7 +2143,7 @@ public class ParkingService {
                 || slot.getAssignedReservationId() != null
                 || hasActiveParkingRecordForSlot(slot.getSlotNumber())) return true;
         LocalDateTime now = LocalDateTime.now();
-        for (Reservation reservation : reservations) {
+        for (Reservation reservation : parkingState.reservations) {
             if (reservation.getSlotNumber() != null
                     && reservation.getSlotNumber().equalsIgnoreCase(slot.getSlotNumber())
                     && isActiveReservation(reservation, now)) return true;
@@ -2704,10 +2799,10 @@ public class ParkingService {
         return null;
     }
 
-    public List<ParkingRecord> getRecords() {
+    public synchronized List<ParkingRecord> getRecords() {
         if (currentUser == null) return Collections.emptyList();
         List<ParkingRecord> visible = new ArrayList<>();
-        for (ParkingRecord record : records) {
+        for (ParkingRecord record : parkingState.records) {
             if (currentUser.getUserType() == UserType.PARKING_ADMINISTRATOR
                     || currentUser.getUserId().equals(record.getVisitorId())) {
                 visible.add(record.copy());
@@ -2716,7 +2811,7 @@ public class ParkingService {
         return Collections.unmodifiableList(visible);
     }
 
-    private boolean isBlank(String text) {
+    private static boolean isBlank(String text) {
         return text == null || text.trim().isEmpty();
     }
 }

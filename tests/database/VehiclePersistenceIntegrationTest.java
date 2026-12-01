@@ -9,6 +9,9 @@ import service.ParkingService;
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
+import java.net.URLDecoder;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -20,15 +23,29 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
 
 /** Opt-in MySQL vehicle persistence tests; every database operation is restricted to parking_kaboss_test. */
 public final class VehiclePersistenceIntegrationTest {
     private static final String TEST_DATABASE = "parking_kaboss_test";
+    private static final String TEST_LOCK_NAME = "parking_kaboss_test_integration_suite";
+    private static final int TEST_LOCK_TIMEOUT_SECONDS = 30;
     private static final String TEST_PASSWORD = "ParkingTest!Pass1";
     private static final AccountRepository REPOSITORY = new AccountRepository();
+    private static final Set<String> GENERATED_USER_IDS = new LinkedHashSet<>();
+    private static final Set<String> GENERATED_USERNAMES = new LinkedHashSet<>();
+    private static final Set<String> APPROVED_JDBC_OPTIONS = Set.of();
+    private static final Set<String> TEST_SCHEMA_TABLES = Set.of(
+            "user_accounts", "student_profiles", "personnel_profiles", "parking_slots", "vehicles",
+            "vehicle_applications", "vehicle_application_payments", "reservations", "parking_records",
+            "vehicle_reminders", "campus_map_landmarks");
 
     private VehiclePersistenceIntegrationTest() { }
 
@@ -38,25 +55,112 @@ public final class VehiclePersistenceIntegrationTest {
             return;
         }
         requireTestDatabaseUrl();
-        initializeTestSchema();
-        Fixture administrator = createAdministrator();
+        try (Connection lockConnection = acquireTestLock()) {
+            try {
+                initializeTestSchema();
+                Fixture administrator = createAdministrator();
 
-        testStudentInitialAndPaidRegistration(administrator);
-        testPersonnelFirstVehiclePersistence();
-        testRegistrationRejectionAndResubmission(administrator);
-        testDuplicatePlateDoesNotChangeMemoryState();
-        testVehicleEditingAndHistoryDeletionGuard(administrator);
-        testExpiredAndEarlyRenewal(administrator);
-        testConcurrentRenewalSubmission();
-        testReminderPersistence(administrator);
+                testStudentInitialAndPaidRegistration(administrator);
+                testPersonnelFirstVehiclePersistence();
+                testRegistrationRejectionAndResubmission(administrator);
+                testDuplicatePlateDoesNotChangeMemoryState();
+                testVehicleEditingAndHistoryDeletionGuard(administrator);
+                testExpiredAndEarlyRenewal(administrator);
+                testConcurrentRenewalSubmission();
+                testReminderPersistence(administrator);
 
-        System.out.println("PASS: isolated MySQL vehicle persistence integration tests.");
+                System.out.println("PASS: isolated MySQL vehicle persistence integration tests.");
+            } finally {
+                try {
+                    cleanupTestData();
+                } finally {
+                    releaseTestLock(lockConnection);
+                }
+            }
+        }
     }
 
     private static void requireTestDatabaseUrl() {
         String url = System.getenv("PARKING_DB_URL");
-        if (url == null || !url.matches("^jdbc:mysql://[^/]+/" + TEST_DATABASE + "(?:\\?.*)?$")) {
+        if (url == null || !url.startsWith("jdbc:")) {
             throw new IllegalStateException("PARKING_DB_URL must target the isolated " + TEST_DATABASE + " database.");
+        }
+        URI parsedUrl;
+        try {
+            parsedUrl = new URI(url.substring("jdbc:".length()));
+        } catch (URISyntaxException ex) {
+            throw new IllegalStateException("PARKING_DB_URL is malformed.", ex);
+        }
+        String authority = parsedUrl.getRawAuthority();
+        int port = parsedUrl.getPort();
+        if (!"mysql".equalsIgnoreCase(parsedUrl.getScheme()) || parsedUrl.getHost() == null
+                || parsedUrl.getRawUserInfo() != null || parsedUrl.getRawFragment() != null
+                || !("/" + TEST_DATABASE).equals(parsedUrl.getRawPath())
+                || (authority != null && authority.endsWith(":")) || port == 0 || port > 65535) {
+            throw new IllegalStateException("PARKING_DB_URL must target the isolated "
+                    + TEST_DATABASE + " database with a valid host and port.");
+        }
+        rejectDatabaseSelectorOptions(url);
+    }
+
+    private static void rejectDatabaseSelectorOptions(String url) {
+        int queryStart = url.indexOf('?');
+        if (queryStart < 0) return;
+        String query = url.substring(queryStart + 1);
+        try {
+            URLDecoder.decode(query, StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException ex) {
+            throw new IllegalStateException("PARKING_DB_URL contains malformed query options.", ex);
+        }
+        Set<String> seen = new HashSet<>();
+        for (String option : query.split("[&;]", -1)) {
+            if (option.isEmpty()) {
+                throw new IllegalStateException("PARKING_DB_URL contains malformed query options.");
+            }
+            int equals = option.indexOf('=');
+            String name = equals < 0 ? option : option.substring(0, equals);
+            try {
+                name = URLDecoder.decode(name, StandardCharsets.UTF_8).trim().toLowerCase(Locale.ROOT);
+            } catch (IllegalArgumentException ex) {
+                throw new IllegalStateException("PARKING_DB_URL contains malformed query options.", ex);
+            }
+            if (!seen.add(name) || !APPROVED_JDBC_OPTIONS.contains(name)) {
+                throw new IllegalStateException(
+                        "PARKING_DB_URL query options are not approved for integration tests.");
+            }
+        }
+    }
+
+    private static Connection acquireTestLock() throws SQLException {
+        Connection connection = DriverManager.getConnection(System.getenv("PARKING_DB_URL"),
+                System.getenv("PARKING_DB_USER"), System.getenv("PARKING_DB_PASSWORD"));
+        try (PreparedStatement statement = connection.prepareStatement("SELECT GET_LOCK(?, ?)")) {
+            statement.setString(1, TEST_LOCK_NAME);
+            statement.setInt(2, TEST_LOCK_TIMEOUT_SECONDS);
+            try (ResultSet results = statement.executeQuery()) {
+                if (!results.next() || results.getInt(1) != 1) {
+                    throw new SQLException("Timed out acquiring the shared integration-test lock.");
+                }
+            }
+            return connection;
+        } catch (SQLException | RuntimeException | Error ex) {
+            try {
+                connection.close();
+            } catch (SQLException closeError) {
+                ex.addSuppressed(closeError);
+            }
+            throw ex;
+        }
+    }
+
+    private static void releaseTestLock(Connection connection) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("SELECT RELEASE_LOCK(?)")) {
+            statement.setString(1, TEST_LOCK_NAME);
+            try (ResultSet results = statement.executeQuery()) {
+                if (!results.next() || results.getInt(1) != 1) {
+                    throw new SQLException("Unable to release the shared integration-test lock.");
+                }
+            }
         }
     }
 
@@ -71,14 +175,275 @@ public final class VehiclePersistenceIntegrationTest {
                 || !schema.contains("USE parking_kaboss;")) {
             throw new IllegalStateException("The expected Parking-ka-BOSS schema setup was not found.");
         }
-        schema = schema.replace("CREATE DATABASE IF NOT EXISTS parking_kaboss",
-                        "CREATE DATABASE IF NOT EXISTS " + TEST_DATABASE)
-                .replace("USE parking_kaboss;", "USE " + TEST_DATABASE + ";");
+        schema = rewriteAndValidateTestSchema(schema);
         try (Connection connection = DriverManager.getConnection(serverUrl, user, password);
              Statement statement = connection.createStatement()) {
-            for (String sql : schema.split(";")) {
-                if (!sql.isBlank()) statement.execute(sql.trim());
+            for (String sql : splitSchemaStatements(schema)) statement.execute(sql);
+        }
+    }
+
+    private static String rewriteAndValidateTestSchema(String schema) {
+        String testSchema = schema.replace("CREATE DATABASE IF NOT EXISTS parking_kaboss",
+                        "CREATE DATABASE IF NOT EXISTS " + TEST_DATABASE)
+                .replace("USE parking_kaboss;", "USE " + TEST_DATABASE + ";");
+        List<String> statements = splitSchemaStatements(testSchema);
+        if (statements.size() != TEST_SCHEMA_TABLES.size() + 2
+                || !matchesTokens(tokenizeSchemaStatement(statements.get(0)),
+                "CREATE", "DATABASE", "IF", "NOT", "EXISTS", TEST_DATABASE,
+                "CHARACTER", "SET", "utf8mb4", "COLLATE", "utf8mb4_0900_ai_ci")
+                || !matchesTokens(tokenizeSchemaStatement(statements.get(1)), "USE", TEST_DATABASE)) {
+            throw new IllegalStateException("Schema initialization contains unsupported database statements.");
+        }
+
+        Set<String> seenTables = new HashSet<>();
+        for (int i = 2; i < statements.size(); i++) {
+            validateCreateTableStatement(tokenizeSchemaStatement(statements.get(i)), seenTables);
+        }
+        if (!seenTables.equals(TEST_SCHEMA_TABLES)) {
+            throw new IllegalStateException("Schema initialization does not match the approved test schema.");
+        }
+        return testSchema;
+    }
+
+    private static List<String> splitSchemaStatements(String schema) {
+        List<String> statements = new ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        char quote = 0;
+        for (int i = 0; i < schema.length(); i++) {
+            char character = schema.charAt(i);
+            if (quote != 0) {
+                current.append(character);
+                if (character == '\\' && i + 1 < schema.length()) {
+                    char escaped = schema.charAt(++i);
+                    if (escaped == quote && quote != '`') {
+                        throw new IllegalStateException("Backslash-escaped quotes are ambiguous in the schema.");
+                    }
+                    current.append(escaped);
+                } else if (character == quote) {
+                    if (i + 1 < schema.length() && schema.charAt(i + 1) == quote) {
+                        current.append(schema.charAt(++i));
+                    } else {
+                        quote = 0;
+                    }
+                }
+                continue;
             }
+            if (character == '\'' || character == '"' || character == '`') {
+                quote = character;
+                current.append(character);
+            } else if (character == '#' || isMySqlDashComment(schema, i)) {
+                while (i < schema.length() && schema.charAt(i) != '\n' && schema.charAt(i) != '\r') i++;
+                current.append(' ');
+            } else if (character == '/' && i + 1 < schema.length()
+                    && schema.charAt(i + 1) == '*') {
+                if (i + 2 < schema.length()
+                        && (schema.charAt(i + 2) == '!' || schema.charAt(i + 2) == '+'
+                        || (Character.toUpperCase(schema.charAt(i + 2)) == 'M'
+                        && i + 3 < schema.length() && schema.charAt(i + 3) == '!'))) {
+                    throw new IllegalStateException("Executable or optimizer comments are not allowed in the schema.");
+                }
+                int commentEnd = schema.indexOf("*/", i + 2);
+                if (commentEnd < 0) throw new IllegalStateException("Schema contains an unterminated block comment.");
+                int nestedComment = schema.indexOf("/*", i + 2);
+                if (nestedComment >= 0 && nestedComment < commentEnd) {
+                    throw new IllegalStateException("Nested block comments are ambiguous in the schema.");
+                }
+                current.append(' ');
+                i = commentEnd + 1;
+            } else if (character == ';') {
+                addSchemaStatement(statements, current);
+                current.setLength(0);
+            } else {
+                current.append(character);
+            }
+        }
+        if (quote != 0) throw new IllegalStateException("Schema contains an unterminated quoted value.");
+        addSchemaStatement(statements, current);
+        return statements;
+    }
+
+    private static boolean isMySqlDashComment(String text, int index) {
+        return text.charAt(index) == '-' && index + 1 < text.length()
+                && text.charAt(index + 1) == '-'
+                && index + 2 < text.length()
+                && text.charAt(index + 2) <= 0x20;
+    }
+
+    private static void addSchemaStatement(List<String> statements, StringBuilder current) {
+        if (!current.toString().trim().isEmpty()) statements.add(current.toString().trim());
+    }
+
+    private static List<SchemaToken> tokenizeSchemaStatement(String statement) {
+        List<SchemaToken> tokens = new ArrayList<>();
+        for (int i = 0; i < statement.length();) {
+            char character = statement.charAt(i);
+            if (Character.isWhitespace(character)) {
+                i++;
+                continue;
+            }
+            if (character == '"') {
+                throw new IllegalStateException("Double-quoted SQL is ambiguous in the schema.");
+            }
+            if (character == '\'' || character == '`') {
+                char quote = character;
+                StringBuilder value = new StringBuilder();
+                boolean closed = false;
+                i++;
+                while (i < statement.length()) {
+                    character = statement.charAt(i++);
+                    if (character == '\\' && i < statement.length()) {
+                        char escaped = statement.charAt(i++);
+                        if (escaped == quote && quote != '`') {
+                            throw new IllegalStateException("Backslash-escaped quotes are ambiguous in the schema.");
+                        }
+                        value.append(character).append(escaped);
+                    } else if (character == quote) {
+                        if (i < statement.length() && statement.charAt(i) == quote) {
+                            value.append(quote);
+                            i++;
+                        } else {
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        value.append(character);
+                    }
+                }
+                if (!closed) throw new IllegalStateException("Schema contains an unterminated quoted value.");
+                tokens.add(new SchemaToken(value.toString(),
+                        quote == '\'' ? SchemaToken.LITERAL : SchemaToken.IDENTIFIER));
+            } else if (isIdentifierStart(character)) {
+                int start = i++;
+                while (i < statement.length() && isIdentifierPart(statement.charAt(i))) i++;
+                tokens.add(new SchemaToken(statement.substring(start, i), SchemaToken.IDENTIFIER));
+            } else if (Character.isDigit(character)) {
+                int start = i++;
+                while (i < statement.length()
+                        && (Character.isDigit(statement.charAt(i)) || statement.charAt(i) == '.')) i++;
+                tokens.add(new SchemaToken(statement.substring(start, i), SchemaToken.NUMBER));
+            } else {
+                tokens.add(new SchemaToken(String.valueOf(character), SchemaToken.SYMBOL));
+                i++;
+            }
+        }
+        return tokens;
+    }
+
+    private static boolean isIdentifierStart(char character) {
+        return Character.isLetter(character) || character == '_' || character == '$';
+    }
+
+    private static boolean isIdentifierPart(char character) {
+        return isIdentifierStart(character) || Character.isDigit(character);
+    }
+
+    private static boolean matchesTokens(List<SchemaToken> tokens, String... expected) {
+        if (tokens.size() != expected.length) return false;
+        for (int i = 0; i < expected.length; i++) {
+            if (tokens.get(i).kind != SchemaToken.IDENTIFIER
+                    || !tokens.get(i).text.equalsIgnoreCase(expected[i])) return false;
+        }
+        return true;
+    }
+
+    private static void validateCreateTableStatement(List<SchemaToken> tokens, Set<String> seenTables) {
+        if (tokens.size() < 10 || !isWord(tokens, 0, "CREATE") || !isWord(tokens, 1, "TABLE")
+                || !isWord(tokens, 2, "IF") || !isWord(tokens, 3, "NOT")
+                || !isWord(tokens, 4, "EXISTS")) {
+            throw new IllegalStateException("Schema contains an unsupported SQL statement.");
+        }
+        QualifiedName tableName = readQualifiedName(tokens, 5);
+        String table = tableName.name.toLowerCase(Locale.ROOT);
+        if (tableName.qualifier != null && !TEST_DATABASE.equalsIgnoreCase(tableName.qualifier)) {
+            throw new IllegalStateException("Schema references a table outside " + TEST_DATABASE + ".");
+        }
+        if (!TEST_SCHEMA_TABLES.contains(table) || !seenTables.add(table)
+                || tableName.nextToken >= tokens.size()
+                || !isSymbol(tokens, tableName.nextToken, "(")) {
+            throw new IllegalStateException("Schema contains an unsupported or duplicate table definition.");
+        }
+        validateQualifiedNames(tokens);
+        int depth = 0;
+        int closingIndex = -1;
+        for (int i = tableName.nextToken; i < tokens.size(); i++) {
+            if (isSymbol(tokens, i, "(")) depth++;
+            if (isSymbol(tokens, i, ")")) {
+                if (--depth < 0) throw new IllegalStateException("Schema table definition has unbalanced parentheses.");
+                if (depth == 0) {
+                    closingIndex = i;
+                    break;
+                }
+            }
+        }
+        if (closingIndex < 0 || depth != 0 || tokens.size() != closingIndex + 4
+                || !isWord(tokens, closingIndex + 1, "ENGINE")
+                || !isSymbol(tokens, closingIndex + 2, "=")
+                || !isWord(tokens, closingIndex + 3, "InnoDB")) {
+            throw new IllegalStateException("Schema table definition has unsupported trailing SQL.");
+        }
+    }
+
+    private static QualifiedName readQualifiedName(List<SchemaToken> tokens, int start) {
+        if (start >= tokens.size() || tokens.get(start).kind != SchemaToken.IDENTIFIER
+                || tokens.get(start).text.indexOf('.') >= 0) {
+            throw new IllegalStateException("Schema contains an ambiguous object name.");
+        }
+        String first = tokens.get(start).text;
+        if (start + 2 < tokens.size() && isSymbol(tokens, start + 1, ".")) {
+            if (tokens.get(start + 2).kind != SchemaToken.IDENTIFIER
+                    || tokens.get(start + 2).text.indexOf('.') >= 0) {
+                throw new IllegalStateException("Schema contains an ambiguous qualified object name.");
+            }
+            return new QualifiedName(first, tokens.get(start + 2).text, start + 3);
+        }
+        return new QualifiedName(null, first, start + 1);
+    }
+
+    private static void validateQualifiedNames(List<SchemaToken> tokens) {
+        for (int i = 0; i + 2 < tokens.size(); i++) {
+            SchemaToken qualifier = tokens.get(i);
+            if (qualifier.kind == SchemaToken.IDENTIFIER && isSymbol(tokens, i + 1, ".")
+                    && tokens.get(i + 2).kind == SchemaToken.IDENTIFIER
+                    && !TEST_DATABASE.equalsIgnoreCase(qualifier.text)) {
+                throw new IllegalStateException("Schema contains a qualified reference outside "
+                        + TEST_DATABASE + ".");
+            }
+        }
+    }
+
+    private static boolean isWord(List<SchemaToken> tokens, int index, String expected) {
+        return index < tokens.size() && tokens.get(index).kind == SchemaToken.IDENTIFIER
+                && tokens.get(index).text.equalsIgnoreCase(expected);
+    }
+
+    private static boolean isSymbol(List<SchemaToken> tokens, int index, String expected) {
+        return index < tokens.size() && tokens.get(index).kind == SchemaToken.SYMBOL
+                && tokens.get(index).text.equals(expected);
+    }
+
+    private static final class SchemaToken {
+        private static final int IDENTIFIER = 0;
+        private static final int LITERAL = 1;
+        private static final int NUMBER = 2;
+        private static final int SYMBOL = 3;
+        private final String text;
+        private final int kind;
+
+        private SchemaToken(String text, int kind) {
+            this.text = text;
+            this.kind = kind;
+        }
+    }
+
+    private static final class QualifiedName {
+        private final String qualifier;
+        private final String name;
+        private final int nextToken;
+
+        private QualifiedName(String qualifier, String name, int nextToken) {
+            this.qualifier = qualifier;
+            this.name = name;
+            this.nextToken = nextToken;
         }
     }
 
@@ -89,6 +454,8 @@ public final class VehiclePersistenceIntegrationTest {
         require("OK".equals(signup.submitStudentRegistration("Integration Student", studentNumber,
                         "Test Program", username, TEST_PASSWORD, "Car", uniquePlate())),
                 "The existing Student initial-registration flow changed.");
+        GENERATED_USERNAMES.add(username);
+        trackGeneratedUser(username);
 
         ParkingService admin = administratorService(administrator);
         require("OK".equals(admin.approveInitialAccountRegistration(username)),
@@ -128,7 +495,8 @@ public final class VehiclePersistenceIntegrationTest {
         ParkingService adminBeforePayment = administratorService(administrator);
         require(!"OK".equals(adminBeforePayment.approveVehicleApplication(application.getApplicationId())),
                 "A fee-bearing application was approved without verified payment.");
-        int pendingPaymentsBefore = adminBeforePayment.getPendingPaymentVerificationCount();
+        require(countPendingPayments(application.getApplicationId()) == 0,
+                "The test application already has a pending payment before submission.");
 
         byte[] firstProof = receiptImage(1);
         require("OK".equals(restartedOwner.submitVehiclePayment(application.getApplicationId(),
@@ -136,13 +504,13 @@ public final class VehiclePersistenceIntegrationTest {
                 "Initial payment proof submission failed.");
         ParkingService adminForRejection = administratorService(administrator);
         adminForRejection.getVehicles();
-        require(adminForRejection.getPendingPaymentVerificationCount() == pendingPaymentsBefore + 1,
-                "Pending payment-verification count did not include the new payment.");
+        require(countPendingPayments(application.getApplicationId()) == 1,
+                "The test application's pending payment was not persisted.");
         require("OK".equals(adminForRejection.rejectVehiclePayment(application.getApplicationId(),
                         "Receipt reference is unreadable.")),
                 "Payment rejection failed.");
-        require(adminForRejection.getPendingPaymentVerificationCount() == pendingPaymentsBefore,
-                "Rejected payment remained in the pending-verification count.");
+        require(countPendingPayments(application.getApplicationId()) == 0,
+                "Rejected test payment remained pending.");
 
         ParkingService ownerAfterRejection = new ParkingService();
         require(ownerAfterRejection.login(username, TEST_PASSWORD, UserType.STUDENT) != null,
@@ -160,12 +528,12 @@ public final class VehiclePersistenceIntegrationTest {
 
         ParkingService adminForApproval = administratorService(administrator);
         adminForApproval.getVehicles();
-        require(adminForApproval.getPendingPaymentVerificationCount() == pendingPaymentsBefore + 1,
-                "Resubmitted payment was not included in the pending-verification count.");
+        require(countPendingPayments(application.getApplicationId()) == 1,
+                "The resubmitted test payment was not pending.");
         require("OK".equals(adminForApproval.verifyVehiclePayment(application.getApplicationId())),
                 "Payment verification failed.");
-        require(adminForApproval.getPendingPaymentVerificationCount() == pendingPaymentsBefore,
-                "Verified payment remained in the pending-verification count.");
+        require(countPendingPayments(application.getApplicationId()) == 0,
+                "Verified test payment remained pending.");
         require(Arrays.equals(secondProof, adminForApproval.getVehiclePaymentProof(application.getApplicationId())),
                 "The latest submitted proof was not restored for verification.");
         require("OK".equals(adminForApproval.approveVehicleApplication(application.getApplicationId())),
@@ -448,64 +816,76 @@ public final class VehiclePersistenceIntegrationTest {
         String vehicleId = withVehicle ? AccountRepository.newId("VEH-") : null;
         String plate = withVehicle ? uniquePlate() : null;
         try (Connection connection = DatabaseConnection.getConnection()) {
-            try (PreparedStatement account = connection.prepareStatement(
-                    "INSERT INTO user_accounts (user_id, username, password_hash, user_role, full_name, "
-                            + "profile_info, registration_status) VALUES (?, ?, ?, ?, ?, '', 'APPROVED')")) {
-                account.setString(1, userId);
-                account.setString(2, username);
-                account.setString(3, PasswordHasher.hash(TEST_PASSWORD));
-                account.setString(4, role.name());
-                account.setString(5, fullName);
-                account.executeUpdate();
-            }
-            if (role == UserType.STUDENT) {
-                try (PreparedStatement profile = connection.prepareStatement(
-                        "INSERT INTO student_profiles (user_id, student_number, course_year) VALUES (?, ?, ?)")) {
-                    profile.setString(1, userId);
-                    profile.setString(2, identity);
-                    profile.setString(3, program);
-                    profile.executeUpdate();
+            connection.setAutoCommit(false);
+            try {
+                try (PreparedStatement account = connection.prepareStatement(
+                        "INSERT INTO user_accounts (user_id, username, password_hash, user_role, full_name, "
+                                + "profile_info, registration_status) VALUES (?, ?, ?, ?, ?, '', 'APPROVED')")) {
+                    account.setString(1, userId);
+                    account.setString(2, username);
+                    account.setString(3, PasswordHasher.hash(TEST_PASSWORD));
+                    account.setString(4, role.name());
+                    account.setString(5, fullName);
+                    account.executeUpdate();
                 }
-            } else if (role == UserType.SCHOOL_PERSONNEL) {
-                try (PreparedStatement profile = connection.prepareStatement(
-                        "INSERT INTO personnel_profiles (user_id, personnel_number, department) VALUES (?, ?, ?)")) {
-                    profile.setString(1, userId);
-                    profile.setString(2, identity);
-                    profile.setString(3, program);
-                    profile.executeUpdate();
+                if (role == UserType.STUDENT) {
+                    try (PreparedStatement profile = connection.prepareStatement(
+                            "INSERT INTO student_profiles (user_id, student_number, course_year) VALUES (?, ?, ?)")) {
+                        profile.setString(1, userId);
+                        profile.setString(2, identity);
+                        profile.setString(3, program);
+                        profile.executeUpdate();
+                    }
+                } else if (role == UserType.SCHOOL_PERSONNEL) {
+                    try (PreparedStatement profile = connection.prepareStatement(
+                            "INSERT INTO personnel_profiles (user_id, personnel_number, department) VALUES (?, ?, ?)")) {
+                        profile.setString(1, userId);
+                        profile.setString(2, identity);
+                        profile.setString(3, program);
+                        profile.executeUpdate();
+                    }
                 }
-            }
-            if (withVehicle) {
-                try (PreparedStatement vehicle = connection.prepareStatement(
-                        "INSERT INTO vehicles (vehicle_id, owner_id, plate_number, vehicle_type, sticker_category, "
-                                + "registration_status, approval_date, expiration_date, payment_status) "
-                                + "VALUES (?, ?, ?, 'Sedan', ?, 'APPROVED', ?, ?, 'NOT_REQUIRED')")) {
-                    vehicle.setString(1, vehicleId);
-                    vehicle.setString(2, userId);
-                    vehicle.setString(3, plate);
-                    vehicle.setString(4, role.getLabel());
-                    vehicle.setDate(5, Date.valueOf(LocalDate.now().minusMonths(5)));
-                    vehicle.setDate(6, Date.valueOf(expirationDate));
-                    vehicle.executeUpdate();
+                if (withVehicle) {
+                    try (PreparedStatement vehicle = connection.prepareStatement(
+                            "INSERT INTO vehicles (vehicle_id, owner_id, plate_number, vehicle_type, sticker_category, "
+                                    + "registration_status, approval_date, expiration_date, payment_status) "
+                                    + "VALUES (?, ?, ?, 'Sedan', ?, 'APPROVED', ?, ?, 'NOT_REQUIRED')")) {
+                        vehicle.setString(1, vehicleId);
+                        vehicle.setString(2, userId);
+                        vehicle.setString(3, plate);
+                        vehicle.setString(4, role.getLabel());
+                        vehicle.setDate(5, Date.valueOf(LocalDate.now().minusMonths(5)));
+                        vehicle.setDate(6, Date.valueOf(expirationDate));
+                        vehicle.executeUpdate();
+                    }
+                    try (PreparedStatement application = connection.prepareStatement(
+                            "INSERT INTO vehicle_applications (application_id, vehicle_id, owner_id, application_type, "
+                                    + "fee_amount, applicant_name, identification_number, program_or_department, "
+                                    + "vehicle_type, plate_number, application_status) "
+                                    + "VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'Sedan', ?, 'APPROVED')")) {
+                        application.setString(1, AccountRepository.newId("APP-"));
+                        application.setString(2, vehicleId);
+                        application.setString(3, userId);
+                        application.setString(4, role == UserType.STUDENT
+                                ? "STUDENT_INITIAL_REGISTRATION" : "PERSONNEL_INITIAL_REGISTRATION");
+                        application.setString(5, fullName);
+                        application.setString(6, identity);
+                        application.setString(7, program);
+                        application.setString(8, plate);
+                        application.executeUpdate();
+                    }
                 }
-                try (PreparedStatement application = connection.prepareStatement(
-                        "INSERT INTO vehicle_applications (application_id, vehicle_id, owner_id, application_type, "
-                                + "fee_amount, applicant_name, identification_number, program_or_department, "
-                                + "vehicle_type, plate_number, application_status) "
-                                + "VALUES (?, ?, ?, ?, 0, ?, ?, ?, 'Sedan', ?, 'APPROVED')")) {
-                    application.setString(1, AccountRepository.newId("APP-"));
-                    application.setString(2, vehicleId);
-                    application.setString(3, userId);
-                    application.setString(4, role == UserType.STUDENT
-                            ? "STUDENT_INITIAL_REGISTRATION" : "PERSONNEL_INITIAL_REGISTRATION");
-                    application.setString(5, fullName);
-                    application.setString(6, identity);
-                    application.setString(7, program);
-                    application.setString(8, plate);
-                    application.executeUpdate();
+                connection.commit();
+            } catch (SQLException | RuntimeException | Error ex) {
+                try {
+                    connection.rollback();
+                } catch (SQLException rollbackError) {
+                    ex.addSuppressed(rollbackError);
                 }
+                throw ex;
             }
         }
+        GENERATED_USER_IDS.add(userId);
         return new Fixture(userId, username, fullName, identity, program, vehicleId, role);
     }
 
@@ -560,6 +940,98 @@ public final class VehiclePersistenceIntegrationTest {
                 rows.next();
                 return rows.getInt(1);
             }
+        }
+    }
+
+    private static int countPendingPayments(String applicationId) throws SQLException {
+        try (Connection connection = DatabaseConnection.getConnection();
+             PreparedStatement statement = connection.prepareStatement(
+                     "SELECT COUNT(*) FROM vehicle_application_payments "
+                             + "WHERE application_id = ? AND payment_status = 'PENDING_VERIFICATION'")) {
+            statement.setString(1, applicationId);
+            try (ResultSet rows = statement.executeQuery()) {
+                rows.next();
+                return rows.getInt(1);
+            }
+        }
+    }
+
+    private static void trackGeneratedUser(String username) throws SQLException {
+        try (Connection connection = DatabaseConnection.getConnection();
+             PreparedStatement statement = connection.prepareStatement(
+                     "SELECT user_id FROM user_accounts WHERE username = ?")) {
+            statement.setString(1, username);
+            try (ResultSet rows = statement.executeQuery()) {
+                require(rows.next(), "Could not identify the generated Student account.");
+                GENERATED_USER_IDS.add(rows.getString("user_id"));
+            }
+        }
+    }
+
+    private static void cleanupTestData() throws SQLException {
+        if (GENERATED_USER_IDS.isEmpty() && GENERATED_USERNAMES.isEmpty()) return;
+        try (Connection connection = DatabaseConnection.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                Set<String> userIds = new LinkedHashSet<>(GENERATED_USER_IDS);
+                for (String username : GENERATED_USERNAMES) {
+                    try (PreparedStatement statement = connection.prepareStatement(
+                            "SELECT user_id FROM user_accounts WHERE username = ?")) {
+                        statement.setString(1, username);
+                        try (ResultSet rows = statement.executeQuery()) {
+                            if (rows.next()) userIds.add(rows.getString("user_id"));
+                        }
+                    }
+                }
+                if (userIds.isEmpty()) {
+                    connection.commit();
+                    return;
+                }
+
+                deletePaymentsForGeneratedOwners(connection, userIds);
+                deleteRowsByIds(connection, "vehicle_reminders", "owner_id", userIds);
+                deleteRowsByIds(connection, "parking_records", "user_id", userIds);
+                deleteRowsByIds(connection, "reservations", "requester_id", userIds);
+                deleteRowsByIds(connection, "vehicle_applications", "owner_id", userIds);
+                deleteRowsByIds(connection, "vehicles", "owner_id", userIds);
+                deleteRowsByIds(connection, "student_profiles", "user_id", userIds);
+                deleteRowsByIds(connection, "personnel_profiles", "user_id", userIds);
+                deleteRowsByIds(connection, "user_accounts", "user_id", userIds);
+                connection.commit();
+            } catch (SQLException | RuntimeException | Error ex) {
+                try {
+                    connection.rollback();
+                } catch (SQLException rollbackError) {
+                    ex.addSuppressed(rollbackError);
+                }
+                throw ex;
+            }
+        }
+    }
+
+private static void deleteRowsByIds(Connection connection, String table, String column,
+                                        Set<String> ids) throws SQLException {
+        if (ids.isEmpty()) return;
+        String placeholders = String.join(", ", java.util.Collections.nCopies(ids.size(), "?"));
+        try (PreparedStatement statement = connection.prepareStatement(
+                "DELETE FROM " + table + " WHERE " + column + " IN (" + placeholders + ")")) {
+            int parameter = 1;
+            for (String id : ids) statement.setString(parameter++, id);
+            statement.executeUpdate();
+        }
+    }
+
+private static void deletePaymentsForGeneratedOwners(Connection connection, Set<String> userIds)
+            throws SQLException {
+        if (userIds.isEmpty()) return;
+        String placeholders = String.join(", ", java.util.Collections.nCopies(userIds.size(), "?"));
+        try (PreparedStatement statement = connection.prepareStatement(
+                "DELETE FROM vehicle_application_payments WHERE application_id IN "
+                        + "(SELECT application_id FROM vehicle_applications WHERE owner_id IN ("
+                        + placeholders + "))")) {
+            int parameter = 1;
+            for (String userId : userIds) statement.setString(parameter++, userId);
+            statement.executeUpdate();
         }
     }
 

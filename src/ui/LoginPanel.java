@@ -197,7 +197,7 @@ public class LoginPanel extends JPanel {
                 showInlineError("Invalid username or password.");
             } else {
                 JOptionPane.showMessageDialog(this, registrationMessage,
-                        "Student Registration", JOptionPane.WARNING_MESSAGE);
+                        "Login Blocked", JOptionPane.WARNING_MESSAGE);
                 showInlineError(registrationMessage);
             }
         }
