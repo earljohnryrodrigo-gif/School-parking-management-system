@@ -100,6 +100,7 @@ public class DashboardPanel extends JPanel {
     private final JLabel pendingStudentHeading = new JLabel("Pending Account Registrations");
     private final Timer expiryReminderTimer = new Timer(60_000, e -> refreshExpiryReminderBanner());
     private final Timer visitorNoShowTimer;
+    private final Timer badgeRefreshTimer;
     private VehicleManagementPanel vehicleManagementPanel;
     private String registrationPromptedUserId;
 
@@ -115,9 +116,21 @@ public class DashboardPanel extends JPanel {
                 showDatabaseError(ex);
             }
         });
+        this.badgeRefreshTimer = new Timer(30_000, e -> {
+            try {
+                if (this.service.getCurrentUser() != null
+                        && this.service.getCurrentUser().getUserType() == UserType.PARKING_ADMINISTRATOR) {
+                    refreshAdminBadges();
+                }
+            } catch (DatabaseException ex) {
+                ((Timer) e.getSource()).stop();
+                showDatabaseError(ex);
+            }
+        });
         this.sidebar = new NavigationSidebar(() -> {
             expiryReminderTimer.stop();
             visitorNoShowTimer.stop();
+            badgeRefreshTimer.stop();
             transitionOverlay.stop();
             registrationPromptedUserId = null;
             service.logout();
@@ -328,10 +341,15 @@ public class DashboardPanel extends JPanel {
         String selectedLabel = navigationLabelFor(selected, role);
         sidebar.setItems(items, selectedLabel);
         if (role == UserType.PARKING_ADMINISTRATOR) {
-            sidebar.setBadge("Reservations", service.getPendingVisitorReservationCount());
-            sidebar.setBadge("Registered Users", service.getPendingAccountRegistrationCount());
-            sidebar.setBadge("Payment Verification", service.getPendingPaymentVerificationCount());
+            refreshAdminBadges();
         }
+    }
+
+    private void refreshAdminBadges() {
+        sidebar.setBadge("Reservations", service.getPendingReservationCount());
+        sidebar.setBadge("Registered Users", service.getPendingAccountRegistrationCount());
+        sidebar.setBadge("Registered Vehicles", service.getPendingVehicleApplicationCount());
+        sidebar.setBadge("Payment Verification", service.getPendingPaymentVerificationCount());
     }
 
     private void addAdminZoneNavItem(java.util.List<NavigationSidebar.NavItem> items, String icon,
@@ -525,15 +543,25 @@ public class DashboardPanel extends JPanel {
         arrivedBtn.addActionListener(e -> {
             Reservation selected = selectedReservation(table);
             if (selected == null) return;
-            showReservationActionResult(() -> service.markVisitorArrived(selected.getReservationId()),
-                    "Visitor arrival recorded.");
+            if (selected.getRequesterRole() == UserType.SCHOOL_PERSONNEL) {
+                showReservationActionResult(() -> service.markPersonnelArrived(selected.getReservationId()),
+                        "School Personnel arrival recorded; the slot is now occupied.");
+            } else {
+                showReservationActionResult(() -> service.markVisitorArrived(selected.getReservationId()),
+                        "Visitor arrival recorded.");
+            }
         });
 
         departedBtn.addActionListener(e -> {
             Reservation selected = selectedReservation(table);
             if (selected == null) return;
-            showReservationActionResult(() -> service.markVisitorDeparted(selected.getReservationId()),
-                    "Visitor departure recorded and the slot released.");
+            if (selected.getRequesterRole() == UserType.SCHOOL_PERSONNEL) {
+                showReservationActionResult(() -> service.markPersonnelDeparted(selected.getReservationId()),
+                        "School Personnel departure recorded and the slot released.");
+            } else {
+                showReservationActionResult(() -> service.markVisitorDeparted(selected.getReservationId()),
+                        "Visitor departure recorded and the slot released.");
+            }
         });
 
         adminResActions.setOpaque(false);
@@ -1308,6 +1336,7 @@ public class DashboardPanel extends JPanel {
         if (user != null) {
             if (!expiryReminderTimer.isRunning()) expiryReminderTimer.start();
             if (!visitorNoShowTimer.isRunning()) visitorNoShowTimer.start();
+            if (isAdmin && !badgeRefreshTimer.isRunning()) badgeRefreshTimer.start();
             userBannerLabel.setText(user.getUserType().getLabel() + ": " + user.getName() + " (" + user.getUserId() + ")");
 
             selectImmediateBtn.setVisible(isStudent || isPersonnel);
@@ -1352,9 +1381,7 @@ public class DashboardPanel extends JPanel {
         ParkingService.SlotSummary slotSummary = service.getSlotSummary(role);
         java.util.List<Reservation> visibleReservations = service.getReservations();
         if (isAdmin) {
-            sidebar.setBadge("Reservations", service.getPendingVisitorReservationCount());
-            sidebar.setBadge("Registered Users", service.getPendingAccountRegistrationCount());
-            sidebar.setBadge("Payment Verification", service.getPendingPaymentVerificationCount());
+            refreshAdminBadges();
         }
         int available = slotSummary.getAvailable();
         int occupied = slotSummary.getOccupied();

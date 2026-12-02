@@ -175,17 +175,24 @@ public final class VehicleManagementPanel extends JPanel {
 
     private JPanel applicationForm(JTextField fullName, JTextField identity, JTextField program,
                                    JComboBox<String> type, JTextField plate, String identityLabel, String programLabel) {
-        JPanel form = new JPanel(new GridLayout(5, 2, 8, 8));
+        JPanel form = new JPanel(new GridLayout(0, 2, 8, 8));
         form.setBackground(Theme.CARD_WHITE);
-        form.add(new JLabel("Full Name")); form.add(fullName);
-        form.add(new JLabel(identityLabel)); form.add(identity);
-        form.add(new JLabel(programLabel)); form.add(program);
-        form.add(new JLabel("Vehicle Type")); form.add(type);
-        form.add(new JLabel("Plate Number")); form.add(plate);
-        for (Component component : form.getComponents()) {
-            if (component instanceof JTextField) Theme.styleInput((JTextField) component);
-        }
+        form.setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
+        addFormField(form, "Full Name", fullName);
+        addFormField(form, identityLabel, identity);
+        addFormField(form, programLabel, program);
+        addFormField(form, "Vehicle Type", type);
+        addFormField(form, "Plate Number", plate);
         return form;
+    }
+
+    private void addFormField(JPanel form, String label, Component field) {
+        JLabel fieldLabel = new JLabel(label);
+        fieldLabel.setFont(Theme.FONT_LABEL);
+        fieldLabel.setForeground(Theme.TEXT_MUTED);
+        form.add(fieldLabel);
+        form.add(field);
+        if (field instanceof JTextField textField) Theme.styleInput(textField);
     }
 
     private void renewSelected() {

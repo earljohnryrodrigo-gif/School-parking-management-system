@@ -608,6 +608,15 @@ public class ParkingService {
         }
     }
 
+    public int getPendingVehicleApplicationCount() {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return 0;
+        try {
+            return accountRepository.countPendingVehicleApplications();
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to count pending vehicle applications.", ex);
+        }
+    }
+
     public synchronized void logout() {
         this.currentUser = null;
     }
@@ -1271,6 +1280,19 @@ public class ParkingService {
         return count;
     }
 
+    public synchronized int getPendingReservationCount() {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return 0;
+        reloadPersistedReservationsForAdministrator();
+        processVisitorNoShows();
+        int count = 0;
+        for (Reservation reservation : parkingState.reservations) {
+            if (!"Pending".equalsIgnoreCase(reservation.getStatus())) continue;
+            if (reservation.getRequesterRole() == UserType.VISITOR
+                    || reservation.getRequesterRole() == UserType.SCHOOL_PERSONNEL) count++;
+        }
+        return count;
+    }
+
     /** Assigns an available Visitor slot and Administrator-selected times before approving the request. */
     public synchronized String assignAndApproveVisitorReservation(String reservationId, String slotNumber,
                                                                   String startTime, String endTime) {
@@ -1761,9 +1783,30 @@ public class ParkingService {
         Reservation reservation = findReservation(reservationId);
         if (reservation == null) return "Reservation not found.";
         if (reservation.getRequesterRole() != UserType.VISITOR) return "Departure processing is only for Visitor reservations.";
+        if ("Approved".equalsIgnoreCase(reservation.getStatus())) {
+            ParkingSlot approvedSlot = findStoredSlot(reservation.getSlotNumber());
+            if (approvedSlot == null || !isSlotHeldByReservation(approvedSlot, reservation)) {
+                return "The assigned slot is no longer reserved by this reservation.";
+            }
+            LocalDateTime releaseTime = LocalDateTime.now();
+            Reservation releasedReservation = reservation.copy();
+            releasedReservation.markDeparted(releaseTime);
+            try {
+                if (!accountRepository.releaseReservationWithoutArrival(releasedReservation, releaseTime)) {
+                    refreshVisitorReservationState(reservation.getRequesterId());
+                    return "Reservation changed before release; its current state was refreshed.";
+                }
+            } catch (SQLException ex) {
+                throw new DatabaseException("Unable to release the Visitor reservation.", ex);
+            }
+            reservation.markDeparted(releaseTime);
+            approvedSlot.clearAssignments();
+            approvedSlot.updateAvailability(true);
+            return "OK";
+        }
         if (!"Arrived".equalsIgnoreCase(reservation.getStatus())) {
             refreshVisitorReservationState(reservation.getRequesterId());
-            return "Only an arrived Visitor can be marked departed.";
+            return "Only an approved or arrived Visitor reservation can be marked departed.";
         }
         ParkingSlot slot = findStoredSlot(reservation.getSlotNumber());
         if (!isSlotHeldByReservation(slot, reservation) || slot.checkAvailability()) {
@@ -1789,6 +1832,122 @@ public class ParkingService {
         activeRecord.recordExit(now);
         slot.clearAssignments();
         slot.updateAvailability(true);
+        return "OK";
+    }
+
+    public synchronized String markPersonnelArrived(String reservationId) {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return "Only Administrators can mark a School Personnel member as arrived.";
+        reloadPersistedReservationsForAdministrator();
+        Reservation reservation = findReservation(reservationId);
+        if (reservation == null) return "Reservation not found.";
+        if (reservation.getRequesterRole() != UserType.SCHOOL_PERSONNEL) return "Arrival processing is only for School Personnel reservations.";
+        if (!"Approved".equalsIgnoreCase(reservation.getStatus())) return "Only an approved School Personnel reservation can be marked arrived.";
+        ParkingSlot slot = findStoredSlot(reservation.getSlotNumber());
+        if (slot == null) return "The assigned slot is no longer available.";
+        if (hasActiveParkingRecordForSlot(slot.getSlotNumber())) {
+            return "The assigned slot already has an active parking record.";
+        }
+        if (!isSlotHeldByReservation(slot, reservation) || slot.checkAvailability()) {
+            return "The assigned slot is no longer reserved by this reservation.";
+        }
+        try {
+            replaceVehiclesForOwner(reservation.getRequesterId(),
+                    accountRepository.findVehiclesForOwner(reservation.getRequesterId()));
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to verify the reserved Personnel vehicle.", ex);
+        }
+        Vehicle reservedVehicle = findStoredVehicle(reservation.getVehicleId());
+        String plateNumber = reservedVehicle != null ? reservedVehicle.getPlateNumber() : reservation.getPlateNumber();
+        SchoolPersonnel personnel = personnelMap.get(reservation.getRequesterName().toLowerCase(Locale.ROOT));
+        String holderId = personnel != null ? personnel.getPersonnelId() : reservation.getRequesterId();
+
+        LocalDateTime now = LocalDateTime.now();
+        Reservation arrivedReservation = reservation.copy();
+        arrivedReservation.markArrived(now);
+        ParkingRecord record = new ParkingRecord(AccountRepository.newId("REC-"),
+                reservation.getRequesterId(), holderId, reservation.getVehicleId(),
+                reservation.getReservationId(), slot.getSlotNumber(), plateNumber,
+                now, null, false, UserType.SCHOOL_PERSONNEL);
+        try {
+            if (!accountRepository.recordPersonnelArrival(arrivedReservation, record)) {
+                refreshVisitorReservationState(reservation.getRequesterId());
+                return "Reservation changed before arrival; its current state was refreshed.";
+            }
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to record the School Personnel arrival.", ex);
+        }
+        reservation.markArrived(now);
+        parkingState.records.add(record);
+        slot.updateAvailability(false);
+        if (personnel != null) {
+            personnel.clearReservedSlot();
+            personnel.setAssignedSlotNumber(slot.getSlotNumber());
+        }
+        return "OK";
+    }
+
+    public synchronized String markPersonnelDeparted(String reservationId) {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return "Only Administrators can mark a School Personnel member as departed.";
+        reloadPersistedReservationsForAdministrator();
+        Reservation reservation = findReservation(reservationId);
+        if (reservation == null) return "Reservation not found.";
+        if (reservation.getRequesterRole() != UserType.SCHOOL_PERSONNEL) return "Departure processing is only for School Personnel reservations.";
+        if ("Approved".equalsIgnoreCase(reservation.getStatus())) {
+            ParkingSlot approvedSlot = findStoredSlot(reservation.getSlotNumber());
+            if (approvedSlot == null || !isSlotHeldByReservation(approvedSlot, reservation)) {
+                return "The assigned slot is no longer reserved by this reservation.";
+            }
+            LocalDateTime releaseTime = LocalDateTime.now();
+            Reservation releasedReservation = reservation.copy();
+            releasedReservation.markDeparted(releaseTime);
+            try {
+                if (!accountRepository.releaseReservationWithoutArrival(releasedReservation, releaseTime)) {
+                    refreshVisitorReservationState(reservation.getRequesterId());
+                    return "Reservation changed before release; its current state was refreshed.";
+                }
+            } catch (SQLException ex) {
+                throw new DatabaseException("Unable to release the School Personnel reservation.", ex);
+            }
+            reservation.markDeparted(releaseTime);
+            approvedSlot.clearAssignments();
+            approvedSlot.updateAvailability(true);
+            SchoolPersonnel personnel = personnelMap.get(reservation.getRequesterName().toLowerCase(Locale.ROOT));
+            if (personnel != null) personnel.clearReservedSlot();
+            return "OK";
+        }
+        if (!"Arrived".equalsIgnoreCase(reservation.getStatus())) {
+            refreshVisitorReservationState(reservation.getRequesterId());
+            return "Only an approved or arrived School Personnel reservation can be marked departed.";
+        }
+        ParkingSlot slot = findStoredSlot(reservation.getSlotNumber());
+        if (!isSlotHeldByReservation(slot, reservation) || slot.checkAvailability()) {
+            return "The assigned slot is no longer occupied by this reservation.";
+        }
+        ParkingRecord activeRecord = findActiveVisitorRecord(reservation);
+        if (activeRecord == null || hasOtherActiveParkingRecordForSlot(slot.getSlotNumber(), activeRecord)) {
+            return "The active parking record does not match this reservation; the slot was not released.";
+        }
+
+        LocalDateTime now = LocalDateTime.now();
+        Reservation departedReservation = reservation.copy();
+        departedReservation.markDeparted(now);
+        try {
+            if (!accountRepository.recordPersonnelDeparture(departedReservation, activeRecord.getRecordId(), now)) {
+                refreshVisitorReservationState(reservation.getRequesterId());
+                return "Reservation changed before departure; its current state was refreshed.";
+            }
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to record the School Personnel departure.", ex);
+        }
+        reservation.markDeparted(now);
+        activeRecord.recordExit(now);
+        slot.clearAssignments();
+        slot.updateAvailability(true);
+        SchoolPersonnel personnel = personnelMap.get(reservation.getRequesterName().toLowerCase(Locale.ROOT));
+        if (personnel != null) {
+            personnel.clearReservedSlot();
+            personnel.setAssignedSlotNumber(null);
+        }
         return "OK";
     }
 
