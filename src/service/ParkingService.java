@@ -154,6 +154,7 @@ public class ParkingService {
     private final Map<String, Student> students = new HashMap<>();
     private final Map<String, SchoolPersonnel> personnelMap = new HashMap<>();
     private final Map<String, Visitor> visitors = new HashMap<>();
+    private final Map<String, String> resolvedNameCache = new HashMap<>();
 
     static final class ParkingState {
         final List<ParkingSlot> slots;
@@ -2197,20 +2198,38 @@ public class ParkingService {
         if (slot == null || !canAccessZone(slot)) return "-";
         if (slot.getAssignedStudentId() != null) {
             Student st = findStudentById(slot.getAssignedStudentId());
-            String name = st != null ? st.getName() : "Unknown";
+            String name = st != null ? st.getName() : cachedName("student:" + slot.getAssignedStudentId(),
+                    () -> accountRepository.findStudentFullNameByNumber(slot.getAssignedStudentId()));
             return name + " (" + slot.getAssignedStudentId() + ") - Student";
         }
         if (slot.getAssignedPersonnelId() != null) {
             SchoolPersonnel sp = findPersonnelById(slot.getAssignedPersonnelId());
-            String name = sp != null ? sp.getName() : "Unknown";
+            String name = sp != null ? sp.getName() : cachedName("personnel:" + slot.getAssignedPersonnelId(),
+                    () -> accountRepository.findPersonnelFullNameByNumber(slot.getAssignedPersonnelId()));
             return name + " (" + slot.getAssignedPersonnelId() + ") - School Personnel";
         }
         if (slot.getAssignedVisitorId() != null) {
             Visitor v = findVisitorById(slot.getAssignedVisitorId());
-            String name = v != null ? v.getName() : "Unknown";
+            String name = v != null ? v.getName() : cachedName("visitor:" + slot.getAssignedVisitorId(),
+                    () -> accountRepository.findFullNameByUserId(slot.getAssignedVisitorId()));
             return name + " (" + slot.getAssignedVisitorId() + ") - Visitor";
         }
         return "-";
+    }
+
+    private String cachedName(String key, java.util.concurrent.Callable<String> resolver) {
+        String cached = resolvedNameCache.get(key);
+        if (cached != null) return cached;
+        try {
+            String name = resolver.call();
+            if (name == null || name.isBlank()) return "Unknown";
+            resolvedNameCache.put(key, name);
+            return name;
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to resolve a stored name.", ex);
+        } catch (Exception ex) {
+            throw new DatabaseException("Unable to resolve a stored name.", ex);
+        }
     }
 
     public synchronized String addSlot(String slotNumber, String slotType, String zoneType) {
@@ -2946,7 +2965,8 @@ public class ParkingService {
                 || (currentUser.getUserType() != UserType.PARKING_ADMINISTRATOR
                 && !currentUser.getUserId().equals(vehicle.getOwnerId()))) return "-";
         for (UserAccount account : accounts.values()) if (account.getUserId().equals(vehicle.getOwnerId())) return account.getFullName();
-        return "Unknown";
+        return cachedName("owner:" + vehicle.getOwnerId(),
+                () -> accountRepository.findFullNameByUserId(vehicle.getOwnerId()));
     }
 
     private Vehicle findEditableVehicle(String vehicleId) {

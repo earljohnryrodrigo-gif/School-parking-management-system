@@ -358,8 +358,43 @@ public class DashboardPanel extends JPanel {
             adminSlotZone = zone;
             slotInput.setText("");
             navigateTo(slotsTabPanel, label);
-            refreshAll();
+            refreshAdminZoneSlots();
         }));
+    }
+
+    private void refreshAdminZoneSlots() {
+        java.util.List<ParkingSlot> slotsForTable = new java.util.ArrayList<>(
+                service.getSlotsForAdministratorZone(adminSlotZone));
+        sortAdminSlots(slotsForTable);
+        populateSlotRows(slotsForTable);
+    }
+
+    private void sortAdminSlots(java.util.List<ParkingSlot> slotsForTable) {
+        slotsForTable.sort(java.util.Comparator
+                .comparingInt((ParkingSlot slot) -> switch (service.classifySlot(slot)) {
+                    case AVAILABLE -> 0;
+                    case RESERVED -> 1;
+                    case OCCUPIED -> 2;
+                })
+                .thenComparing(ParkingSlot::getSlotNumber, String.CASE_INSENSITIVE_ORDER));
+    }
+
+    private void populateSlotRows(java.util.List<ParkingSlot> slotsForTable) {
+        slotModel.setRowCount(0);
+        for (ParkingSlot s : slotsForTable) {
+            String status = switch (service.classifySlot(s)) {
+                case AVAILABLE -> "Available";
+                case OCCUPIED -> "Occupied";
+                case RESERVED -> "Reserved";
+            };
+            slotModel.addRow(new Object[]{
+                    s.getSlotNumber(),
+                    s.getSlotType(),
+                    s.getZoneType(),
+                    status,
+                    service.getSlotHolderDisplay(s)
+            });
+        }
     }
 
     private void addNavItem(java.util.List<NavigationSidebar.NavItem> items, String icon, String label, Component target) {
@@ -381,21 +416,8 @@ public class DashboardPanel extends JPanel {
             sidebar.setSelected(label);
             return;
         }
-        BufferedImage previousView = captureCurrentTab();
         tabs.setSelectedComponent(target);
-        tabs.revalidate();
-        tabs.repaint();
         sidebar.setSelected(label);
-        if (previousView != null) transitionOverlay.fadeFrom(previousView);
-    }
-
-    private BufferedImage captureCurrentTab() {
-        if (!tabs.isShowing() || tabs.getWidth() < 2 || tabs.getHeight() < 2) return null;
-        BufferedImage image = new BufferedImage(tabs.getWidth(), tabs.getHeight(), BufferedImage.TYPE_INT_ARGB);
-        Graphics2D graphics = image.createGraphics();
-        tabs.printAll(graphics);
-        graphics.dispose();
-        return image;
     }
 
     private String navigationLabelFor(Component component, UserType role) {
@@ -1380,9 +1402,6 @@ public class DashboardPanel extends JPanel {
         java.util.List<ParkingSlot> visibleSlots = service.getSlotsForUser(role);
         ParkingService.SlotSummary slotSummary = service.getSlotSummary(role);
         java.util.List<Reservation> visibleReservations = service.getReservations();
-        if (isAdmin) {
-            refreshAdminBadges();
-        }
         int available = slotSummary.getAvailable();
         int occupied = slotSummary.getOccupied();
         int reserved = slotSummary.getReserved();
@@ -1416,33 +1435,12 @@ public class DashboardPanel extends JPanel {
         if (isAdmin) refreshZoneOverview(visibleSlots);
 
         boolean slotListAccessible = !(isStudent || isPersonnel) || service.canAccessParkingSlotsForCurrentUser();
-        slotModel.setRowCount(0);
         java.util.List<ParkingSlot> slotsForTable = new java.util.ArrayList<>(isAdmin
                 ? service.getSlotsForAdministratorZone(adminSlotZone)
                 : service.getSlotsSortedByStatus(role));
-        if (isAdmin) {
-            slotsForTable.sort(java.util.Comparator
-                    .comparingInt((ParkingSlot slot) -> switch (service.classifySlot(slot)) {
-                        case AVAILABLE -> 0;
-                        case RESERVED -> 1;
-                        case OCCUPIED -> 2;
-                    })
-                    .thenComparing(ParkingSlot::getSlotNumber, String.CASE_INSENSITIVE_ORDER));
-        }
-        if (slotListAccessible) for (ParkingSlot s : slotsForTable) {
-            String status = switch (service.classifySlot(s)) {
-                case AVAILABLE -> "Available";
-                case OCCUPIED -> "Occupied";
-                case RESERVED -> "Reserved";
-            };
-            slotModel.addRow(new Object[]{
-                    s.getSlotNumber(),
-                    s.getSlotType(),
-                    s.getZoneType(),
-                    status,
-                    service.getSlotHolderDisplay(s)
-            });
-        }
+        if (isAdmin) sortAdminSlots(slotsForTable);
+        if (slotListAccessible) populateSlotRows(slotsForTable);
+        else slotModel.setRowCount(0);
 
         reservationModel.setRowCount(0);
         for (Reservation r : visibleReservations) {
@@ -1567,21 +1565,6 @@ public class DashboardPanel extends JPanel {
         TabTransitionOverlay() {
             setOpaque(false);
             setVisible(false);
-        }
-
-        void fadeFrom(BufferedImage image) {
-            if (image == null) return;
-            if (fadeTimer != null) fadeTimer.stop();
-            previousView = image;
-            frame = 0;
-            setVisible(true);
-            repaint();
-            fadeTimer = new Timer(16, e -> {
-                frame++;
-                if (frame >= 8) stop();
-                else repaint();
-            });
-            fadeTimer.start();
         }
 
         void stop() {

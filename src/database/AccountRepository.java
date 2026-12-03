@@ -65,6 +65,44 @@ public final class AccountRepository {
         return accounts;
     }
 
+    public String findFullNameByUserId(String userId) throws SQLException {
+        if (userId == null || userId.isBlank()) return null;
+        String sql = "SELECT full_name FROM user_accounts WHERE user_id = ?";
+        try (Connection connection = DatabaseConnection.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, userId);
+            try (ResultSet results = statement.executeQuery()) {
+                return results.next() ? results.getString("full_name") : null;
+            }
+        }
+    }
+
+    public String findStudentFullNameByNumber(String studentNumber) throws SQLException {
+        if (studentNumber == null || studentNumber.isBlank()) return null;
+        String sql = "SELECT ua.full_name FROM student_profiles sp "
+                + "JOIN user_accounts ua ON ua.user_id = sp.user_id WHERE sp.student_number = ?";
+        try (Connection connection = DatabaseConnection.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, studentNumber);
+            try (ResultSet results = statement.executeQuery()) {
+                return results.next() ? results.getString("full_name") : null;
+            }
+        }
+    }
+
+    public String findPersonnelFullNameByNumber(String personnelNumber) throws SQLException {
+        if (personnelNumber == null || personnelNumber.isBlank()) return null;
+        String sql = "SELECT ua.full_name FROM personnel_profiles pp "
+                + "JOIN user_accounts ua ON ua.user_id = pp.user_id WHERE pp.personnel_number = ?";
+        try (Connection connection = DatabaseConnection.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, personnelNumber);
+            try (ResultSet results = statement.executeQuery()) {
+                return results.next() ? results.getString("full_name") : null;
+            }
+        }
+    }
+
     public boolean usernameExists(String username) throws SQLException {
         return exists("SELECT 1 FROM user_accounts WHERE username = ?", username);
     }
