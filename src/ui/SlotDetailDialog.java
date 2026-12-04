@@ -9,19 +9,17 @@ import service.ParkingService;
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
 import java.awt.*;
-import java.awt.event.MouseAdapter;
-import java.awt.event.MouseEvent;
 import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
-import java.util.Optional;
 
 /**
  * Clean dialog showing parking slot details and context-sensitive actions.
  */
 public final class SlotDetailDialog extends JDialog {
 
-    private final ParkingService service;
-    private final ParkingSlot slot;
+    private static final long serialVersionUID = 1L;
+
+    private transient final ParkingService service;
+    private transient final ParkingSlot slot;
     private final ParkingService.SlotStatus status;
 
     private boolean actionPerformed = false;
@@ -318,7 +316,7 @@ public final class SlotDetailDialog extends JDialog {
         int choice = JOptionPane.showConfirmDialog(this, form, "Assign Slot " + slot.getSlotNumber(), JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
         if (choice != JOptionPane.OK_OPTION) return;
 
-        String userId = getSelectedUserId(typeBox, userBox);
+        String userId = getSelectedUserId(userBox);
         if (userId == null) {
             JOptionPane.showMessageDialog(this, "Select a valid user.");
             return;
@@ -349,8 +347,7 @@ public final class SlotDetailDialog extends JDialog {
         }
     }
 
-    private String getSelectedUserId(JComboBox<String> typeBox, JComboBox<String> userBox) {
-        String type = (String) typeBox.getSelectedItem();
+    private String getSelectedUserId(JComboBox<String> userBox) {
         String selected = (String) userBox.getSelectedItem();
         if (selected == null) return null;
         String id = selected.substring(selected.lastIndexOf('(') + 1, selected.lastIndexOf(')'));

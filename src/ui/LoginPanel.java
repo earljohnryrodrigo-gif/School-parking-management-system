@@ -6,10 +6,12 @@ import database.DatabaseException;
 import javax.swing.*;
 import java.awt.*;
 
-public class LoginPanel extends JPanel {
+public final class LoginPanel extends JPanel {
 
-    private final ParkingService service;
-    private final Runnable onAuthSuccess;
+    private static final long serialVersionUID = 1L;
+
+    private transient final ParkingService service;
+    private transient final Runnable onAuthSuccess;
 
     private JTextField nameField;
     private JPasswordField passField;

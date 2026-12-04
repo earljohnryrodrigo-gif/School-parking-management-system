@@ -1,6 +1,5 @@
 package ui;
 
-import model.ParkingRecord;
 import model.ParkingSlot;
 import model.Reservation;
 import model.SchoolPersonnel;
@@ -29,6 +28,8 @@ import java.util.Map;
  */
 public final class CampusParkingMapPanel extends JPanel {
 
+    private static final long serialVersionUID = 1L;
+
     private static final double MIN_ZOOM = 0.5;
     private static final double MAX_ZOOM = 2.5;
     private static final int BASE_W = 1400;
@@ -36,13 +37,13 @@ public final class CampusParkingMapPanel extends JPanel {
 
     private enum Status { AVAILABLE, OCCUPIED, RESERVED, INACTIVE }
 
-    private final ParkingService service;
+    private transient final ParkingService service;
     private UserType role;
     private final CampusCanvas canvas = new CampusCanvas();
     private JScrollPane scroll;
     private Timer refreshTimer;
-    private SwingWorker<List<SlotView>, Void> worker;
-    private volatile List<SlotView> snapshot = new ArrayList<>();
+    private transient SwingWorker<List<SlotView>, Void> worker;
+    private transient volatile List<SlotView> snapshot = new ArrayList<>();
 
     public CampusParkingMapPanel(ParkingService service) {
         this.service = service;
@@ -148,7 +149,6 @@ public final class CampusParkingMapPanel extends JPanel {
             @Override protected List<SlotView> doInBackground() {
                 List<ParkingSlot> slots = service.getSlotsForUser(role);
                 List<Reservation> reservations = service.getReservations();
-                List<ParkingRecord> records = service.getRecords();
                 Map<String, String> names = new HashMap<>();
                 for (Student s : service.getStudents().values()) { names.put(s.getStudentId(), s.getName()); if (s.getUserId()!=null) names.put(s.getUserId(), s.getName()); }
                 for (SchoolPersonnel p : service.getPersonnelMap().values()) { names.put(p.getPersonnelId(), p.getName()); if (p.getUserId()!=null) names.put(p.getUserId(), p.getName()); }
@@ -162,12 +162,12 @@ public final class CampusParkingMapPanel extends JPanel {
                         st = s == ParkingService.SlotStatus.AVAILABLE ? Status.AVAILABLE
                                 : s == ParkingService.SlotStatus.RESERVED ? Status.RESERVED : Status.OCCUPIED;
                     }
-                    String owner = null, plate = null;
+                    String owner = null;
                     if (st == Status.RESERVED) {
                         for (Reservation r : reservations) {
                             if (r.getSlotNumber()!=null && r.getSlotNumber().equalsIgnoreCase(slot.getSlotNumber())
                                     && ("Approved".equalsIgnoreCase(r.getStatus()) || "Arrived".equalsIgnoreCase(r.getStatus()))) {
-                                owner = r.getRequesterName(); plate = r.getPlateNumber(); break;
+                                owner = r.getRequesterName(); break;
                             }
                         }
                     }
@@ -177,14 +177,7 @@ public final class CampusParkingMapPanel extends JPanel {
                                 : slot.getAssignedVisitorId();
                         if (id != null) owner = names.getOrDefault(id, id);
                     }
-                    if (plate == null && st == Status.OCCUPIED) {
-                        for (ParkingRecord rec : records) {
-                            if (rec.getSlotNumber()!=null && rec.getSlotNumber().equalsIgnoreCase(slot.getSlotNumber()) && rec.getExitTime()==null) {
-                                plate = rec.getPlateNumberSnapshot(); break;
-                            }
-                        }
-                    }
-                    out.add(new SlotView(slot, st, owner, plate));
+                    out.add(new SlotView(slot, st, owner));
                 }
                 return out;
             }
@@ -252,9 +245,8 @@ public final class CampusParkingMapPanel extends JPanel {
         final ParkingSlot slot;
         final Status status;
         final String owner;
-        final String plate;
-        SlotView(ParkingSlot slot, Status status, String owner, String plate) {
-            this.slot = slot; this.status = status; this.owner = owner; this.plate = plate;
+        SlotView(ParkingSlot slot, Status status, String owner) {
+            this.slot = slot; this.status = status; this.owner = owner;
         }
     }
 
@@ -296,9 +288,10 @@ public final class CampusParkingMapPanel extends JPanel {
     }
 
     private final class CampusCanvas extends JPanel {
+        private static final long serialVersionUID = 1L;
         private double zoom = 1.0;
         private JScrollPane scroll;
-        private final List<Bay> bays = new ArrayList<>();
+        private transient final List<Bay> bays = new ArrayList<>();
         private boolean dragging;
         private boolean movedEnough;
         private Point pressPoint;

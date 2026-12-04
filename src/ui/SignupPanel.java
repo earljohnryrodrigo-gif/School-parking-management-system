@@ -8,9 +8,10 @@ import javax.swing.*;
 import java.awt.*;
 
 /** Public Student and Visitor registration form. */
-public class SignupPanel extends JPanel {
-    private final ParkingService service;
-    private final Runnable onShowLogin;
+public final class SignupPanel extends JPanel {
+    private static final long serialVersionUID = 1L;
+    private transient final ParkingService service;
+    private transient final Runnable onShowLogin;
     private final JPanel form = Theme.roundedPanel();
     private final JComboBox<UserType> registrationType =
             new JComboBox<>(new UserType[]{UserType.STUDENT, UserType.VISITOR});

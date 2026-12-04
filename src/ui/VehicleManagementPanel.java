@@ -36,11 +36,12 @@ import java.util.List;
 
 /** Registration, renewal, and administrator review screens for vehicle records. */
 public final class VehicleManagementPanel extends JPanel {
+    private static final long serialVersionUID = 1L;
     private static final String[] FILTERS = {"All", "Pending", "Approved", "Rejected", "Expired", "Payment Verification", "Expiring Soon"};
     private static final int MAX_RECEIPT_BYTES = 10 * 1024 * 1024;
 
-    private final ParkingService service;
-    private final Runnable refreshDashboard;
+    private transient final ParkingService service;
+    private transient final Runnable refreshDashboard;
     private final DefaultTableModel model = new DefaultTableModel(new String[]{
             "Vehicle ID", "Plate Number", "Vehicle Type", "Sticker Category", "Owner", "Status",
             "Approval Date", "Expiration Date", "Payment Status", "Administrator Note"

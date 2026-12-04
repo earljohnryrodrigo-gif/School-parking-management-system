@@ -3,7 +3,6 @@ package ui;
 import model.AdminActivityLog;
 import model.ParkingRecord;
 import model.ParkingSlot;
-import model.Reservation;
 import model.UserType;
 import model.Vehicle;
 import service.ParkingService;
@@ -11,31 +10,25 @@ import service.ParkingService;
 import javax.swing.*;
 import javax.swing.table.*;
 import java.awt.*;
-import java.awt.event.*;
-import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.List;
-import java.util.function.Consumer;
 
 /**
  * Modern Admin Dashboard with KPI cards, interactive parking map, activity tables, and live updates.
  */
 public final class AdminDashboardPanel extends JPanel {
 
-    private final ParkingService service;
-    private final Runnable onLogout;
+    private static final long serialVersionUID = 1L;
+
+    private transient final ParkingService service;
 
     private final JLabel dateTimeLabel = new JLabel();
     private final JLabel statusInfoLabel = new JLabel("Live monitoring ready");
 
     // KPI Cards
     private JPanel kpiCardsPanel;
-    private JLabel totalCapacityCard;
-    private JLabel availableSlotsCard;
-    private JLabel occupiedSlotsCard;
-    private JLabel activeVehiclesCard;
 
     // Parking Lot Map
     private ParkingLotMapPanel parkingLotMapPanel;
@@ -70,11 +63,10 @@ public final class AdminDashboardPanel extends JPanel {
     // Refresh
     private javax.swing.Timer dashboardRefreshTimer;
     private javax.swing.Timer dateTimeTimer;
-    private SwingWorker<DashboardData, Void> currentRefreshWorker;
+    private transient SwingWorker<DashboardData, Void> currentRefreshWorker;
 
     public AdminDashboardPanel(ParkingService service, Runnable onLogout) {
         this.service = service;
-        this.onLogout = onLogout;
 
         Theme.installDefaults();
         setLayout(new BorderLayout(0, 0));
@@ -484,11 +476,6 @@ public final class AdminDashboardPanel extends JPanel {
                         ? (int) Math.round((double) (data.occupiedSlots + data.reservedSlots) * 100.0 / data.totalSlots)
                         : 0;
 
-                // Zone slots
-                data.studentSlots = new ArrayList<>(service.getSlotsForAdministratorZone("Student"));
-                data.personnelSlots = new ArrayList<>(service.getSlotsForAdministratorZone("School Personnel"));
-                data.visitorSlots = new ArrayList<>(service.getSlotsForAdministratorZone("Visitor"));
-
                 // Entry/Exit activity (recent 200 records)
                 List<ParkingRecord> records = service.getRecords();
                 data.entryExitActivity = records.stream()
@@ -624,15 +611,14 @@ public final class AdminDashboardPanel extends JPanel {
         int reservedSlots;
         int activeVehicles;
         int occupancyPercentage;
-        List<ParkingSlot> studentSlots = new ArrayList<>();
-        List<ParkingSlot> personnelSlots = new ArrayList<>();
-        List<ParkingSlot> visitorSlots = new ArrayList<>();
         List<ParkingRecord> entryExitActivity = new ArrayList<>();
         List<model.AdminActivityLog> adminActivity = new ArrayList<>();
     }
 
     // Custom renderers
     private static class ActivityTableCellRenderer extends DefaultTableCellRenderer {
+        private static final long serialVersionUID = 1L;
+
         @Override
         public Component getTableCellRendererComponent(JTable table, Object value,
                 boolean isSelected, boolean hasFocus, int row, int column) {

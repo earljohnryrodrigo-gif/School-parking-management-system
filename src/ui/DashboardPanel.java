@@ -21,10 +21,12 @@ import java.sql.SQLException;
 import java.time.LocalDate;
 import java.util.function.Supplier;
 
-public class DashboardPanel extends JPanel {
+public final class DashboardPanel extends JPanel {
 
-    private final ParkingService service;
-    private final Runnable onLogout;
+    private static final long serialVersionUID = 1L;
+
+    private transient final ParkingService service;
+    private transient final Runnable onLogout;
 
     private final JLabel headerSubtitleLabel = new JLabel("School Parking Management");
     private final JLabel userBannerLabel = new JLabel("User: -");
@@ -1554,7 +1556,7 @@ public class DashboardPanel extends JPanel {
     /** Paints the previous screen over the new one and fades it out after navigation. */
     private static final class TabTransitionOverlay extends JComponent {
         private static final long serialVersionUID = 1L;
-        private BufferedImage previousView;
+        private transient BufferedImage previousView;
         private int frame;
         private Timer fadeTimer;
 

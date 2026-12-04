@@ -11,7 +11,6 @@ import java.awt.event.MouseEvent;
 import java.awt.event.MouseWheelEvent;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.function.Consumer;
 
 /**
@@ -21,18 +20,20 @@ import java.util.function.Consumer;
  */
 public final class ParkingLotMapPanel extends JPanel {
 
+    private static final long serialVersionUID = 1L;
+
     private static final double MIN_ZOOM = 0.5;
     private static final double MAX_ZOOM = 2.5;
     private static final int BASE_CELL = 104;
     private static final int BASE_GAP = 8;
     private static final int COLS = 8;
 
-    private final ParkingService service;
-    private final Consumer<ParkingSlot> onSlotClick;
-    private final Runnable onFullScreenToggle;
+    private transient final ParkingService service;
+    private transient final Consumer<ParkingSlot> onSlotClick;
+    private transient final Runnable onFullScreenToggle;
 
     private JTabbedPane zoneTabs;
-    private final List<ZoneView> zoneViews = new ArrayList<>();
+    private transient final List<ZoneView> zoneViews = new ArrayList<>();
 
     private Timer autoRefreshTimer;
     private double zoom = 1.0;
@@ -208,8 +209,9 @@ public final class ParkingLotMapPanel extends JPanel {
      * components) so that zoom, pan and hit-testing stay accurate at every scale.
      */
     private final class ZoneView extends JPanel {
+        private static final long serialVersionUID = 1L;
         private final String zoneType;
-        private final List<ParkingSlot> slots = new ArrayList<>();
+        private transient final List<ParkingSlot> slots = new ArrayList<>();
         private JScrollPane scrollPane;
 
         private boolean dragging;

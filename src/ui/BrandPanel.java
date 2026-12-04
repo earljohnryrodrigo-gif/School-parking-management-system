@@ -4,7 +4,9 @@ import javax.swing.*;
 import java.awt.*;
 import java.net.URL;
 
-public class BrandPanel extends JPanel {
+public final class BrandPanel extends JPanel {
+
+    private static final long serialVersionUID = 1L;
 
     public BrandPanel() {
         setLayout(new GridBagLayout());

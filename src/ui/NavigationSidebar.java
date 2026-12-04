@@ -29,7 +29,7 @@ public final class NavigationSidebar extends JPanel {
     private final JLabel brandName = new JLabel("Parking-ka-BOSS");
     private final JButton toggleButton = new JButton("<");
     private final JButton logoutButton;
-    private final List<Item> items = new ArrayList<>();
+    private transient final List<Item> items = new ArrayList<>();
     private boolean collapsed;
     private String selectedLabel;
     private Timer resizeTimer;
