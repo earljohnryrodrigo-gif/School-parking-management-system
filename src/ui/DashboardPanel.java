@@ -340,7 +340,8 @@ public final class DashboardPanel extends JPanel {
 
     private void refreshAdminBadges() {
         sidebar.setBadge("Reservations", service.getPendingReservationCount());
-        sidebar.setBadge("Registered Users", service.getPendingAccountRegistrationCount());
+        sidebar.setBadge("Registered Users",
+                service.getPendingAccountRegistrationCount() + service.getNewVisitorRegistrationCount());
         sidebar.setBadge("Registered Vehicles", service.getPendingVehicleApplicationCount());
         sidebar.setBadge("Payment Verification", service.getPendingPaymentVerificationCount());
     }

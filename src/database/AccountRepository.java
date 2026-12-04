@@ -576,6 +576,17 @@ public final class AccountRepository {
         }
     }
 
+    public int countNewVisitorRegistrations() throws SQLException {
+        String sql = "SELECT COUNT(*) FROM user_accounts WHERE user_role = 'VISITOR' "
+                + "AND registered_at >= CURDATE()";
+        try (Connection connection = DatabaseConnection.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql);
+                ResultSet results = statement.executeQuery()) {
+            results.next();
+            return results.getInt(1);
+        }
+    }
+
     public String approveInitialRegistration(String username, String administratorId,
             LocalDate approvalDate) throws SQLException {
         return reviewInitialRegistration(username, administratorId, approvalDate, true, "");

@@ -614,6 +614,15 @@ public class ParkingService {
         }
     }
 
+    public int getNewVisitorRegistrationCount() {
+        if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return 0;
+        try {
+            return accountRepository.countNewVisitorRegistrations();
+        } catch (SQLException ex) {
+            throw new DatabaseException("Unable to count new visitor registrations.", ex);
+        }
+    }
+
     public int getPendingPaymentVerificationCount() {
         if (!isCurrentUser(UserType.PARKING_ADMINISTRATOR)) return 0;
         try {
