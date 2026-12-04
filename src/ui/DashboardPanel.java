@@ -26,6 +26,7 @@ public class DashboardPanel extends JPanel {
     private final ParkingService service;
     private final Runnable onLogout;
 
+    private final JLabel headerSubtitleLabel = new JLabel("School Parking Management");
     private final JLabel userBannerLabel = new JLabel("User: -");
     private final JLabel statusInfoLabel = new JLabel("Status: Ready");
 
@@ -86,8 +87,6 @@ public class DashboardPanel extends JPanel {
     private JPanel recordsTabPanel;
     private JPanel usersTabPanel;
     private JPanel campusMapTabPanel;
-    private JPanel adminOverviewTabPanel;
-    private JPanel zoneOverviewPanel;
     private UserType displayedRole;
 
     private final JPanel adminResActions = new JPanel(new FlowLayout(FlowLayout.LEFT, 12, 8));
@@ -101,6 +100,7 @@ public class DashboardPanel extends JPanel {
     private final Timer expiryReminderTimer = new Timer(60_000, e -> refreshExpiryReminderBanner());
     private final Timer visitorNoShowTimer;
     private final Timer badgeRefreshTimer;
+    private AdminDashboardPanel adminDashboardPanel;
     private VehicleManagementPanel vehicleManagementPanel;
     private String registrationPromptedUserId;
 
@@ -127,11 +127,13 @@ public class DashboardPanel extends JPanel {
                 showDatabaseError(ex);
             }
         });
+        this.adminDashboardPanel = new AdminDashboardPanel(service, onLogout);
         this.sidebar = new NavigationSidebar(() -> {
             expiryReminderTimer.stop();
             visitorNoShowTimer.stop();
             badgeRefreshTimer.stop();
             transitionOverlay.stop();
+            adminDashboardPanel.stopDashboardRefresh();
             registrationPromptedUserId = null;
             service.logout();
             this.onLogout.run();
@@ -181,7 +183,9 @@ public class DashboardPanel extends JPanel {
     private JPanel buildHeader() {
         JPanel header = new JPanel(new BorderLayout());
         header.setBackground(Theme.PRIMARY_NAVY);
-        header.setBorder(BorderFactory.createEmptyBorder(14, 22, 14, 22));
+        header.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createMatteBorder(0, 0, 3, 0, Theme.ORANGE),
+                BorderFactory.createEmptyBorder(14, 22, 12, 22)));
 
         JPanel heading = new JPanel();
         heading.setLayout(new BoxLayout(heading, BoxLayout.Y_AXIS));
@@ -189,12 +193,11 @@ public class DashboardPanel extends JPanel {
         JLabel brand = new JLabel("Parking-ka-BOSS");
         brand.setForeground(Theme.TEXT_WHITE);
         brand.setFont(Theme.FONT_TITLE);
-        JLabel subtitle = new JLabel("School Parking Management");
-        subtitle.setForeground(new Color(203, 213, 225));
-        subtitle.setFont(Theme.FONT_SUBTITLE);
+        headerSubtitleLabel.setForeground(new Color(203, 213, 225));
+        headerSubtitleLabel.setFont(Theme.FONT_SUBTITLE);
         heading.add(brand);
         heading.add(Box.createVerticalStrut(2));
-        heading.add(subtitle);
+        heading.add(headerSubtitleLabel);
 
         JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, 16, 0));
         right.setOpaque(false);
@@ -203,7 +206,7 @@ public class DashboardPanel extends JPanel {
         userBannerLabel.setFont(Theme.FONT_LABEL_BOLD);
         JLabel avatar = new JLabel("O", SwingConstants.CENTER);
         avatar.setFont(new Font("Segoe UI Symbol", Font.BOLD, 28));
-        avatar.setForeground(new Color(147, 197, 253));
+        avatar.setForeground(Theme.ORANGE);
         avatar.setPreferredSize(new Dimension(38, 38));
         avatar.setToolTipText("Signed-in profile");
         right.add(avatar);
@@ -227,7 +230,6 @@ public class DashboardPanel extends JPanel {
         vehiclesTabPanel = buildVehiclesTab();
         recordsTabPanel = buildRecordsTab();
         usersTabPanel = buildUsersTab();
-        adminOverviewTabPanel = buildAdminOverviewTab();
         campusMapTabPanel = new CampusParkingMapPanel(service);
 
         tabs.addTab("Parking Slots", slotsTabPanel);
@@ -252,17 +254,6 @@ public class DashboardPanel extends JPanel {
         return layer;
     }
 
-    private JPanel buildAdminOverviewTab() {
-        JPanel panel = new JPanel(new BorderLayout(12, 12));
-        panel.setBackground(Theme.BACKGROUND);
-        panel.setBorder(BorderFactory.createEmptyBorder(20, 20, 20, 20));
-        panel.add(Theme.sectionHeader("🏠 Campus Parking Overview", "Live capacity by parking zone"), BorderLayout.NORTH);
-        zoneOverviewPanel = new JPanel(new GridLayout(1, 3, 14, 0));
-        zoneOverviewPanel.setOpaque(false);
-        panel.add(zoneOverviewPanel, BorderLayout.CENTER);
-        return panel;
-    }
-
     private void rebuildTabsForRole(UserType role) {
         Component selected = tabs.getSelectedComponent();
         boolean roleChanged = displayedRole != role;
@@ -276,7 +267,7 @@ public class DashboardPanel extends JPanel {
         }
         tabs.addTab("Campus Parking Map", campusMapTabPanel);
         if (role == UserType.PARKING_ADMINISTRATOR) {
-            tabs.insertTab("Dashboard", null, adminOverviewTabPanel, null, 0);
+            tabs.insertTab("Dashboard", null, adminDashboardPanel, null, 0);
         }
         if (role == UserType.SCHOOL_PERSONNEL || role == UserType.PARKING_ADMINISTRATOR) {
             tabs.addTab("Reservations", reservationsTabPanel);
@@ -292,7 +283,7 @@ public class DashboardPanel extends JPanel {
         if (!roleChanged && selected != null && tabs.indexOfComponent(selected) >= 0) {
             tabs.setSelectedComponent(selected);
         } else if (role == UserType.PARKING_ADMINISTRATOR) {
-            tabs.setSelectedComponent(adminOverviewTabPanel);
+            tabs.setSelectedComponent(adminDashboardPanel);
         } else if (role == UserType.VISITOR) {
             tabs.setSelectedComponent(reservationsTabPanel);
         } else if ((role == UserType.STUDENT || role == UserType.SCHOOL_PERSONNEL)
@@ -313,7 +304,7 @@ public class DashboardPanel extends JPanel {
             addNavItem(items, "🗺", "Campus Parking Map", campusMapTabPanel);
         } else {
             if (role == UserType.PARKING_ADMINISTRATOR)
-                addNavItem(items, "🏠", "Dashboard", adminOverviewTabPanel);
+                addNavItem(items, "🏠", "Dashboard", adminDashboardPanel);
             if (role == UserType.PARKING_ADMINISTRATOR)
                 addNavItem(items, "👥", "Registered Users", usersTabPanel);
             if (role == UserType.PARKING_ADMINISTRATOR) {
@@ -421,7 +412,7 @@ public class DashboardPanel extends JPanel {
     }
 
     private String navigationLabelFor(Component component, UserType role) {
-        if (component == adminOverviewTabPanel) return "Dashboard";
+        if (component == adminDashboardPanel) return "Dashboard";
         if (component == campusMapTabPanel) return "Campus Parking Map";
         if (role == UserType.PARKING_ADMINISTRATOR && component == slotsTabPanel)
             return adminZoneNavigationLabel(adminSlotZone);
@@ -1359,6 +1350,9 @@ public class DashboardPanel extends JPanel {
             if (!expiryReminderTimer.isRunning()) expiryReminderTimer.start();
             if (!visitorNoShowTimer.isRunning()) visitorNoShowTimer.start();
             if (isAdmin && !badgeRefreshTimer.isRunning()) badgeRefreshTimer.start();
+            headerSubtitleLabel.setText(isAdmin
+                    ? "Campus Parking Monitoring System — Administrator"
+                    : "School Parking Management");
             userBannerLabel.setText(user.getUserType().getLabel() + ": " + user.getName() + " (" + user.getUserId() + ")");
 
             selectImmediateBtn.setVisible(isStudent || isPersonnel);
@@ -1399,40 +1393,42 @@ public class DashboardPanel extends JPanel {
         ((CampusParkingMapPanel) campusMapTabPanel).setRole(role);
 
         statsPanel.removeAll();
-        java.util.List<ParkingSlot> visibleSlots = service.getSlotsForUser(role);
         ParkingService.SlotSummary slotSummary = service.getSlotSummary(role);
         java.util.List<Reservation> visibleReservations = service.getReservations();
         int available = slotSummary.getAvailable();
         int occupied = slotSummary.getOccupied();
-        int reserved = slotSummary.getReserved();
         int pendingReservations = countReservations(visibleReservations, "Pending");
-        if (isStudent) {
-            statsPanel.setLayout(new GridLayout(1, 3, 12, 0));
-            statsPanel.add(Theme.statCard("Total Space", String.valueOf(slotSummary.getTotal()), Theme.PRIMARY_BLUE));
-            statsPanel.add(Theme.statCard("Available", String.valueOf(available), Theme.STATUS_GREEN));
-            statsPanel.add(Theme.statCard("Occupied", String.valueOf(occupied), Theme.STATUS_RED));
-        } else if (isPersonnel) {
-            statsPanel.setLayout(new GridLayout(1, 4, 12, 0));
-            statsPanel.add(Theme.statCard("Total Spaces", String.valueOf(slotSummary.getTotal()), Theme.PRIMARY_BLUE));
-            statsPanel.add(Theme.statCard("Available", String.valueOf(available), Theme.STATUS_GREEN));
-            statsPanel.add(Theme.statCard("Occupied", String.valueOf(occupied), Theme.STATUS_RED));
-            statsPanel.add(Theme.statCard("My Reservations", String.valueOf(visibleReservations.size()), Theme.PRIMARY_NAVY));
-        } else if (isVisitor) {
-            statsPanel.setLayout(new GridLayout(1, 3, 12, 0));
-            statsPanel.add(Theme.statCard("My Requests", String.valueOf(visibleReservations.size()), Theme.PRIMARY_BLUE));
-            statsPanel.add(Theme.statCard("Pending", String.valueOf(pendingReservations), Theme.STATUS_ORANGE));
-            statsPanel.add(Theme.statCard("Approved", String.valueOf(countReservations(visibleReservations, "Approved")), Theme.STATUS_GREEN));
+        if (isAdmin) {
+            // AdminDashboardPanel renders the unified 4 KPI summary cards inside the dashboard tab.
+            statsPanel.setVisible(false);
         } else {
-            statsPanel.setLayout(new GridLayout(1, 5, 12, 0));
-            statsPanel.add(Theme.statCard("Total Spaces", String.valueOf(slotSummary.getTotal()), Theme.PRIMARY_BLUE));
-            statsPanel.add(Theme.statCard("Available", String.valueOf(available), Theme.STATUS_GREEN));
-            statsPanel.add(Theme.statCard("Occupied", String.valueOf(occupied), Theme.STATUS_RED));
-            statsPanel.add(Theme.statCard("Reserved", String.valueOf(reserved), Theme.STATUS_ORANGE));
-            statsPanel.add(Theme.statCard("Pending Reservations", String.valueOf(pendingReservations), Theme.PRIMARY_NAVY));
+            statsPanel.setVisible(true);
+            if (isStudent) {
+                statsPanel.setLayout(new GridLayout(1, 3, 12, 0));
+                statsPanel.add(Theme.statCard("Total Space", String.valueOf(slotSummary.getTotal()), Theme.PRIMARY_BLUE));
+                statsPanel.add(Theme.statCard("Available", String.valueOf(available), Theme.STATUS_GREEN));
+                statsPanel.add(Theme.statCard("Occupied", String.valueOf(occupied), Theme.STATUS_RED));
+            } else if (isPersonnel) {
+                statsPanel.setLayout(new GridLayout(1, 4, 12, 0));
+                statsPanel.add(Theme.statCard("Total Spaces", String.valueOf(slotSummary.getTotal()), Theme.PRIMARY_BLUE));
+                statsPanel.add(Theme.statCard("Available", String.valueOf(available), Theme.STATUS_GREEN));
+                statsPanel.add(Theme.statCard("Occupied", String.valueOf(occupied), Theme.STATUS_RED));
+                statsPanel.add(Theme.statCard("My Reservations", String.valueOf(visibleReservations.size()), Theme.ORANGE));
+            } else if (isVisitor) {
+                statsPanel.setLayout(new GridLayout(1, 3, 12, 0));
+                statsPanel.add(Theme.statCard("My Requests", String.valueOf(visibleReservations.size()), Theme.PRIMARY_BLUE));
+                statsPanel.add(Theme.statCard("Pending", String.valueOf(pendingReservations), Theme.STATUS_ORANGE));
+                statsPanel.add(Theme.statCard("Approved", String.valueOf(countReservations(visibleReservations, "Approved")), Theme.STATUS_GREEN));
+            }
         }
         statsPanel.revalidate();
         statsPanel.repaint();
-        if (isAdmin) refreshZoneOverview(visibleSlots);
+        if (isAdmin) {
+            adminDashboardPanel.ensureTimersRunning();
+            adminDashboardPanel.refreshAllData();
+        } else {
+            adminDashboardPanel.stopDashboardRefresh();
+        }
 
         boolean slotListAccessible = !(isStudent || isPersonnel) || service.canAccessParkingSlotsForCurrentUser();
         java.util.List<ParkingSlot> slotsForTable = new java.util.ArrayList<>(isAdmin
@@ -1585,26 +1581,6 @@ public class DashboardPanel extends JPanel {
             g.drawImage(previousView, 0, 0, getWidth(), getHeight(), null);
             g.dispose();
         }
-    }
-
-    private void refreshZoneOverview(java.util.List<ParkingSlot> slots) {
-        zoneOverviewPanel.removeAll();
-        addZoneSummary(slots, "Student", "Student Zone", Theme.PRIMARY_BLUE);
-        addZoneSummary(slots, "School Personnel", "Personnel Zone", Theme.STATUS_ORANGE);
-        addZoneSummary(slots, "Visitor", "Visitor Zone", Theme.STATUS_GREEN);
-        zoneOverviewPanel.revalidate();
-        zoneOverviewPanel.repaint();
-    }
-
-    private void addZoneSummary(java.util.List<ParkingSlot> slots, String zone, String title, Color accent) {
-        int total = 0;
-        int available = 0;
-        for (ParkingSlot slot : slots) {
-            if (!zone.equalsIgnoreCase(slot.getZoneType())) continue;
-            total++;
-            if (service.classifySlot(slot) == ParkingService.SlotStatus.AVAILABLE) available++;
-        }
-        zoneOverviewPanel.add(Theme.statCard(title + "  |  Available / Total", available + " / " + total, accent));
     }
 
     /**

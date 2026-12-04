@@ -62,6 +62,7 @@ public final class VehicleManagementPanel extends JPanel {
     private final JButton submitPaymentButton = Theme.secondaryButton("Submit / Resubmit Payment");
     private final JButton adminRefreshButton = Theme.secondaryButton("Refresh");
     private final JButton ownerRefreshButton = Theme.secondaryButton("Refresh");
+    private boolean actionInProgress;
 
     public VehicleManagementPanel(ParkingService service, Runnable refreshDashboard) {
         this.service = service;
@@ -295,44 +296,84 @@ public final class VehicleManagementPanel extends JPanel {
     }
 
     private void approveSelected() {
+        if (actionInProgress) return;
         VehicleApplication application = selectedApplication();
         if (application == null) return;
-        String result = service.approveVehicleApplication(application.getApplicationId());
-        if ("OK".equals(result)) {
-            refreshDashboard.run();
-            JOptionPane.showMessageDialog(this, "Vehicle approved for five months from today.", "Approved", JOptionPane.INFORMATION_MESSAGE);
-        } else JOptionPane.showMessageDialog(this, result, "Approval Not Completed", JOptionPane.WARNING_MESSAGE);
+        int confirm = JOptionPane.showConfirmDialog(this, applicationSummary(application),
+                "Approve Registration / Renewal", JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
+        if (confirm != JOptionPane.OK_OPTION) return;
+        actionInProgress = true;
+        try {
+            String result = service.approveVehicleApplication(application.getApplicationId());
+            if ("OK".equals(result)) {
+                refreshDashboard.run();
+                JOptionPane.showMessageDialog(this, "Vehicle approved for five months from today.", "Approved", JOptionPane.INFORMATION_MESSAGE);
+            } else JOptionPane.showMessageDialog(this, result, "Approval Not Completed", JOptionPane.WARNING_MESSAGE);
+        } finally {
+            actionInProgress = false;
+            updateActionStates();
+        }
     }
 
     private void rejectSelected() {
+        if (actionInProgress) return;
         VehicleApplication application = selectedApplication();
         if (application == null) return;
         String reason = JOptionPane.showInputDialog(this, "Enter the rejection reason:", "Reject Vehicle Application", JOptionPane.QUESTION_MESSAGE);
         if (reason == null) return;
-        String result = service.rejectVehicleApplication(application.getApplicationId(), reason);
-        if ("OK".equals(result)) refreshDashboard.run();
-        else JOptionPane.showMessageDialog(this, result, "Rejection Not Completed", JOptionPane.WARNING_MESSAGE);
+        int confirm = JOptionPane.showConfirmDialog(this, applicationSummary(application),
+                "Confirm Rejection", JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
+        if (confirm != JOptionPane.OK_OPTION) return;
+        actionInProgress = true;
+        try {
+            String result = service.rejectVehicleApplication(application.getApplicationId(), reason);
+            if ("OK".equals(result)) refreshDashboard.run();
+            else JOptionPane.showMessageDialog(this, result, "Rejection Not Completed", JOptionPane.WARNING_MESSAGE);
+        } finally {
+            actionInProgress = false;
+            updateActionStates();
+        }
     }
 
     private void verifySelectedPayment() {
+        if (actionInProgress) return;
         VehicleApplication application = selectedApplication();
         if (application == null) return;
-        String result = service.verifyVehiclePayment(application.getApplicationId());
-        if ("OK".equals(result)) {
-            refreshDashboard.run();
-            JOptionPane.showMessageDialog(this, "Payment marked VERIFIED. Registration still requires separate approval.",
-                    "Payment Verified", JOptionPane.INFORMATION_MESSAGE);
-        } else JOptionPane.showMessageDialog(this, result, "Verification Not Completed", JOptionPane.WARNING_MESSAGE);
+        int confirm = JOptionPane.showConfirmDialog(this, applicationSummary(application),
+                "Verify Payment", JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
+        if (confirm != JOptionPane.OK_OPTION) return;
+        actionInProgress = true;
+        try {
+            String result = service.verifyVehiclePayment(application.getApplicationId());
+            if ("OK".equals(result)) {
+                refreshDashboard.run();
+                JOptionPane.showMessageDialog(this, "Payment marked VERIFIED. Registration still requires separate approval.",
+                        "Payment Verified", JOptionPane.INFORMATION_MESSAGE);
+            } else JOptionPane.showMessageDialog(this, result, "Verification Not Completed", JOptionPane.WARNING_MESSAGE);
+        } finally {
+            actionInProgress = false;
+            updateActionStates();
+        }
     }
 
     private void rejectSelectedPayment() {
+        if (actionInProgress) return;
         VehicleApplication application = selectedApplication();
         if (application == null) return;
         String reason = JOptionPane.showInputDialog(this, "Enter why this payment could not be verified:", "Reject Payment", JOptionPane.QUESTION_MESSAGE);
         if (reason == null) return;
-        String result = service.rejectVehiclePayment(application.getApplicationId(), reason);
-        if ("OK".equals(result)) refreshDashboard.run();
-        else JOptionPane.showMessageDialog(this, result, "Payment Rejection Not Completed", JOptionPane.WARNING_MESSAGE);
+        int confirm = JOptionPane.showConfirmDialog(this, applicationSummary(application),
+                "Confirm Payment Rejection", JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
+        if (confirm != JOptionPane.OK_OPTION) return;
+        actionInProgress = true;
+        try {
+            String result = service.rejectVehiclePayment(application.getApplicationId(), reason);
+            if ("OK".equals(result)) refreshDashboard.run();
+            else JOptionPane.showMessageDialog(this, result, "Payment Rejection Not Completed", JOptionPane.WARNING_MESSAGE);
+        } finally {
+            actionInProgress = false;
+            updateActionStates();
+        }
     }
 
     private void showSelectedProof() {
@@ -371,7 +412,41 @@ public final class VehicleManagementPanel extends JPanel {
     private Vehicle selectedVehicle() {
         int row = table.getSelectedRow();
         if (row < 0) return null;
-        return findVehicle(model.getValueAt(row, 0).toString());
+        int modelRow = table.convertRowIndexToModel(row);
+        if (modelRow < 0 || modelRow >= model.getRowCount()) return null;
+        Object id = model.getValueAt(modelRow, 0);
+        return id == null ? null : findVehicle(id.toString());
+    }
+
+    /** Compact read-only summary of an application for confirmation dialogs. */
+    private JPanel applicationSummary(VehicleApplication application) {
+        JPanel panel = new JPanel(new GridLayout(0, 2, 8, 8));
+        panel.setBackground(Theme.CARD_WHITE);
+        panel.setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
+        addSummaryRow(panel, "Vehicle ID", application.getVehicleId());
+        addSummaryRow(panel, "Plate Number", application.getPlateNumber());
+        addSummaryRow(panel, "Vehicle Type", application.getVehicleType());
+        addSummaryRow(panel, "Owner", application.getApplicantName());
+        addSummaryRow(panel, "Application", application.getApplicationType());
+        addSummaryRow(panel, "Fee", peso(application.getFeeAmount()));
+        addSummaryRow(panel, "Registration Status", application.getStatus());
+        addSummaryRow(panel, "Payment Status", application.getPaymentStatus());
+        if (!application.getPaymentMethod().isBlank())
+            addSummaryRow(panel, "Payment Method", application.getPaymentMethod());
+        if (!application.getPaymentReference().isBlank())
+            addSummaryRow(panel, "Reference / OR", application.getPaymentReference());
+        return panel;
+    }
+
+    private void addSummaryRow(JPanel panel, String label, String value) {
+        JLabel l = new JLabel(label);
+        l.setFont(Theme.FONT_LABEL);
+        l.setForeground(Theme.TEXT_MUTED);
+        JLabel v = new JLabel(value == null || value.isBlank() ? "-" : value);
+        v.setFont(Theme.FONT_LABEL_BOLD);
+        v.setForeground(Theme.TEXT_DARK);
+        panel.add(l);
+        panel.add(v);
     }
 
     private Vehicle findVehicle(String vehicleId) {
@@ -446,6 +521,17 @@ public final class VehicleManagementPanel extends JPanel {
     }
 
     private void updateActionStates() {
+        if (actionInProgress) {
+            approveButton.setEnabled(false);
+            rejectButton.setEnabled(false);
+            verifyPaymentButton.setEnabled(false);
+            rejectPaymentButton.setEnabled(false);
+            proofButton.setEnabled(false);
+            remindButton.setEnabled(false);
+            renewButton.setEnabled(false);
+            submitPaymentButton.setEnabled(false);
+            return;
+        }
         Vehicle vehicle = selectedVehicle();
         VehicleApplication application = vehicle == null ? null : service.getLatestVehicleApplication(vehicle.getVehicleId());
         boolean initialStudentRegistration = application != null

@@ -321,3 +321,21 @@ CREATE TABLE IF NOT EXISTS campus_map_landmarks (
     CONSTRAINT chk_campus_map_landmarks_y
         CHECK (y_coordinate BETWEEN 0.1200 AND 0.8800)
 ) ENGINE = InnoDB;
+
+CREATE TABLE IF NOT EXISTS admin_activity_log (
+    log_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    admin_id VARCHAR(40) NOT NULL,
+    action VARCHAR(80) NOT NULL,
+    target VARCHAR(150) NOT NULL,
+    details VARCHAR(1000) NOT NULL DEFAULT '',
+    status VARCHAR(255) NOT NULL,
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (log_id),
+    KEY ix_admin_activity_log_created (created_at),
+    KEY ix_admin_activity_log_admin_created (admin_id, created_at),
+    CONSTRAINT fk_admin_activity_log_admin
+        FOREIGN KEY (admin_id)
+        REFERENCES user_accounts (user_id)
+        ON UPDATE CASCADE
+        ON DELETE RESTRICT
+) ENGINE = InnoDB;

@@ -509,6 +509,7 @@ public final class ReservationPersistenceIntegrationTest {
         try (Connection connection = DatabaseConnection.getConnection()) {
             connection.setAutoCommit(false);
             try {
+                deleteRowsByGeneratedIds(connection, "admin_activity_log", "admin_id", GENERATED_USER_IDS);
                 deleteRowsByGeneratedIds(connection, "parking_records", "user_id", GENERATED_USER_IDS);
                 deleteRowsByGeneratedIds(connection, "reservations", "requester_id", GENERATED_USER_IDS);
                 deleteRowsByGeneratedIds(connection, "vehicle_reminders", "owner_id", GENERATED_USER_IDS);

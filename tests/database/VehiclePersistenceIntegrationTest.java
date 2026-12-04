@@ -45,7 +45,7 @@ public final class VehiclePersistenceIntegrationTest {
     private static final Set<String> TEST_SCHEMA_TABLES = Set.of(
             "user_accounts", "student_profiles", "personnel_profiles", "parking_slots", "vehicles",
             "vehicle_applications", "vehicle_application_payments", "reservations", "parking_records",
-            "vehicle_reminders", "campus_map_landmarks");
+            "vehicle_reminders", "campus_map_landmarks", "admin_activity_log");
 
     private VehiclePersistenceIntegrationTest() { }
 
@@ -988,6 +988,7 @@ public final class VehiclePersistenceIntegrationTest {
                     return;
                 }
 
+                deleteRowsByIds(connection, "admin_activity_log", "admin_id", userIds);
                 deletePaymentsForGeneratedOwners(connection, userIds);
                 deleteRowsByIds(connection, "vehicle_reminders", "owner_id", userIds);
                 deleteRowsByIds(connection, "parking_records", "user_id", userIds);

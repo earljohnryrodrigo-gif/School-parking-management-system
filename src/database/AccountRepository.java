@@ -4,6 +4,8 @@ import model.Reservation;
 import model.ParkingRecord;
 import model.ParkingSlot;
 import model.CampusMapLayout;
+import model.Student;
+import model.SchoolPersonnel;
 import model.UserType;
 import model.Vehicle;
 import model.VehicleApplication;
@@ -2655,5 +2657,243 @@ public final class AccountRepository {
         public String getDepartment() {
             return department;
         }
+    }
+
+    public String assignSlotToUser(String slotNumber, String userId, String vehicleId, String adminId) throws SQLException {
+        if (slotNumber == null || slotNumber.isBlank()
+                || userId == null || userId.isBlank()
+                || adminId == null || adminId.isBlank()) {
+            return "Slot, user, and administrator are required.";
+        }
+        if (vehicleId == null || vehicleId.isBlank()) {
+            return "Select an approved, unexpired vehicle for this user.";
+        }
+        String normalizedSlot = slotNumber.trim().toUpperCase(java.util.Locale.ROOT);
+        String cleanUserId = userId.trim();
+        String cleanVehicleId = vehicleId.trim();
+        String[] result = { "OK" };
+        inTransaction(connection -> {
+            try {
+                lockApprovedParkingAdministrator(connection, adminId);
+            } catch (SlotManagementException ex) {
+                result[0] = ex.getMessage();
+                return;
+            }
+
+            String userRole;
+            String accountStatus;
+            try (PreparedStatement userStmt = connection.prepareStatement(
+                    "SELECT user_role, registration_status FROM user_accounts WHERE user_id = ? FOR UPDATE")) {
+                userStmt.setString(1, cleanUserId);
+                try (ResultSet rows = userStmt.executeQuery()) {
+                    if (!rows.next()) {
+                        result[0] = "User account not found.";
+                        return;
+                    }
+                    userRole = rows.getString("user_role");
+                    accountStatus = rows.getString("registration_status");
+                }
+            }
+            if (!"STUDENT".equals(userRole) && !"SCHOOL_PERSONNEL".equals(userRole)) {
+                result[0] = "Only Students and School Personnel can be assigned to zone slots.";
+                return;
+            }
+            if (!"APPROVED".equalsIgnoreCase(accountStatus)) {
+                result[0] = "User account is not approved.";
+                return;
+            }
+
+            String slotType;
+            String zoneType;
+            try (PreparedStatement slotStmt = connection.prepareStatement(
+                    "SELECT slot_type, zone_type, is_active FROM parking_slots WHERE slot_number = ? FOR UPDATE")) {
+                slotStmt.setString(1, normalizedSlot);
+                try (ResultSet rows = slotStmt.executeQuery()) {
+                    if (!rows.next()) {
+                        result[0] = "Slot not found.";
+                        return;
+                    }
+                    if (!rows.getBoolean("is_active")) {
+                        result[0] = "Slot is inactive.";
+                        return;
+                    }
+                    slotType = rows.getString("slot_type");
+                    zoneType = rows.getString("zone_type");
+                }
+            }
+            String expectedZone = "STUDENT".equals(userRole) ? "Student" : "School Personnel";
+            if (!expectedZone.equalsIgnoreCase(zoneType)) {
+                result[0] = "Selected user role cannot be assigned to a " + zoneType + " slot.";
+                return;
+            }
+
+            String plateNumber;
+            String vehicleType;
+            String vehicleStatus;
+            Date expirationDate;
+            try (PreparedStatement vehicleStmt = connection.prepareStatement(
+                    "SELECT owner_id, plate_number, vehicle_type, registration_status, expiration_date "
+                            + "FROM vehicles WHERE vehicle_id = ? FOR UPDATE")) {
+                vehicleStmt.setString(1, cleanVehicleId);
+                try (ResultSet rows = vehicleStmt.executeQuery()) {
+                    if (!rows.next()) {
+                        result[0] = "Vehicle record not found.";
+                        return;
+                    }
+                    if (!cleanUserId.equals(rows.getString("owner_id"))) {
+                        result[0] = "Vehicle does not belong to the selected user.";
+                        return;
+                    }
+                    plateNumber = rows.getString("plate_number");
+                    vehicleType = rows.getString("vehicle_type");
+                    vehicleStatus = rows.getString("registration_status");
+                    expirationDate = rows.getDate("expiration_date");
+                }
+            }
+            if (!"APPROVED".equalsIgnoreCase(vehicleStatus)
+                    || expirationDate == null || expirationDate.toLocalDate().isBefore(LocalDate.now())) {
+                result[0] = "Vehicle registration is not approved or has expired.";
+                return;
+            }
+            if (!isVehicleCompatibleWithSlotType(vehicleType, slotType)) {
+                result[0] = "Vehicle type (" + vehicleType + ") is not compatible with slot type (" + slotType + ").";
+                return;
+            }
+
+            try (PreparedStatement activeUserSession = connection.prepareStatement(
+                    "SELECT record_id FROM parking_records WHERE user_id = ? AND exit_time IS NULL LIMIT 1 FOR UPDATE")) {
+                activeUserSession.setString(1, cleanUserId);
+                try (ResultSet rows = activeUserSession.executeQuery()) {
+                    if (rows.next()) {
+                        result[0] = "This account already has an active parking session.";
+                        return;
+                    }
+                }
+            }
+
+            try (PreparedStatement activeSlotRecord = connection.prepareStatement(
+                    "SELECT record_id FROM parking_records WHERE slot_number = ? AND exit_time IS NULL LIMIT 1 FOR UPDATE")) {
+                activeSlotRecord.setString(1, normalizedSlot);
+                try (ResultSet rows = activeSlotRecord.executeQuery()) {
+                    if (rows.next()) {
+                        result[0] = "Slot is already occupied.";
+                        return;
+                    }
+                }
+            }
+
+            try (PreparedStatement activeSlotReservation = connection.prepareStatement(
+                    "SELECT reservation_id FROM reservations WHERE slot_number = ? "
+                            + "AND reservation_status IN ('APPROVED', 'ARRIVED') "
+                            + "AND (reservation_status = 'ARRIVED' OR end_at IS NULL OR end_at > CURRENT_TIMESTAMP(6)) "
+                            + "LIMIT 1 FOR UPDATE")) {
+                activeSlotReservation.setString(1, normalizedSlot);
+                try (ResultSet rows = activeSlotReservation.executeQuery()) {
+                    if (rows.next()) {
+                        result[0] = "Slot is currently reserved.";
+                        return;
+                    }
+                }
+            }
+
+            try (PreparedStatement insertRecord = connection.prepareStatement(
+                    "INSERT INTO parking_records (record_id, user_id, vehicle_id, reservation_id, "
+                            + "slot_number, plate_number_snapshot, entry_time, exit_time, visitor_id_surrendered) "
+                            + "VALUES (?, ?, ?, NULL, ?, ?, CURRENT_TIMESTAMP(6), NULL, FALSE)")) {
+                insertRecord.setString(1, newId("REC-"));
+                insertRecord.setString(2, cleanUserId);
+                insertRecord.setString(3, cleanVehicleId);
+                insertRecord.setString(4, normalizedSlot);
+                insertRecord.setString(5, plateNumber);
+                insertRecord.executeUpdate();
+            }
+        });
+        return result[0];
+    }
+
+    private static boolean isVehicleCompatibleWithSlotType(String vehicleType, String slotType) {
+        String v = vehicleType == null ? "" : vehicleType.trim().toLowerCase(java.util.Locale.ROOT);
+        String s = slotType == null ? "" : slotType.trim().toLowerCase(java.util.Locale.ROOT);
+        boolean twoWheelerVehicle = "motorcycle".equals(v) || "motorbike".equals(v);
+        boolean fourWheelerVehicle = "car".equals(v) || "sedan".equals(v) || "suv".equals(v) || "van".equals(v);
+        boolean twoWheelerSlot = "motorcycle".equals(s) || "2-wheeler".equals(s) || "two-wheeler".equals(s);
+        boolean fourWheelerSlot = "standard".equals(s) || "pwd".equals(s) || "car".equals(s)
+                || "4-wheeler".equals(s) || "four-wheeler".equals(s);
+        return (twoWheelerVehicle && twoWheelerSlot) || (fourWheelerVehicle && fourWheelerSlot);
+    }
+
+    public Student findStudentById(String studentNumber) throws SQLException {
+        String sql = "SELECT sp.student_number, sp.user_id, sp.course_year, ua.full_name, ua.username "
+                + "FROM student_profiles sp JOIN user_accounts ua ON ua.user_id = sp.user_id "
+                + "WHERE sp.student_number = ?";
+        try (Connection connection = DatabaseConnection.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, studentNumber);
+            try (ResultSet results = statement.executeQuery()) {
+                if (results.next()) {
+                    return new Student(results.getString("student_number"), results.getString("user_id"),
+                            results.getString("course_year"), results.getString("full_name"), results.getString("username"));
+                }
+            }
+        }
+        return null;
+    }
+
+    public SchoolPersonnel findPersonnelById(String personnelNumber) throws SQLException {
+        String sql = "SELECT pp.personnel_number, pp.user_id, pp.department, ua.full_name, ua.username "
+                + "FROM personnel_profiles pp JOIN user_accounts ua ON ua.user_id = pp.user_id "
+                + "WHERE pp.personnel_number = ?";
+        try (Connection connection = DatabaseConnection.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, personnelNumber);
+            try (ResultSet results = statement.executeQuery()) {
+                if (results.next()) {
+                    return new SchoolPersonnel(results.getString("personnel_number"), results.getString("user_id"),
+                            results.getString("department"), results.getString("full_name"), results.getString("username"));
+                }
+            }
+        }
+        return null;
+    }
+
+    public void logAdminActivity(String adminId, String action, String target, String details, String status) throws SQLException {
+        String sql = "INSERT INTO admin_activity_log (admin_id, action, target, details, status, created_at) "
+                + "VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP(6))";
+        try (Connection connection = DatabaseConnection.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, adminId);
+            statement.setString(2, truncate(action, 80));
+            statement.setString(3, truncate(target, 150));
+            statement.setString(4, truncate(details, 1000));
+            statement.setString(5, truncate(status, 255));
+            statement.executeUpdate();
+        }
+    }
+
+    public List<model.AdminActivityLog> getAdminActivityLog(int limit) throws SQLException {
+        String sql = "SELECT admin_id, action, target, details, status, created_at FROM admin_activity_log "
+                + "ORDER BY created_at DESC, log_id DESC LIMIT ?";
+        List<model.AdminActivityLog> logs = new ArrayList<>();
+        try (Connection connection = DatabaseConnection.getConnection();
+                PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setInt(1, Math.max(1, limit));
+            try (ResultSet results = statement.executeQuery()) {
+                while (results.next()) {
+                    logs.add(new model.AdminActivityLog(
+                            localDateTime(results, "created_at"),
+                            results.getString("action"),
+                            results.getString("target"),
+                            results.getString("details"),
+                            results.getString("status")
+                    ));
+                }
+            }
+        }
+        return logs;
+    }
+
+    private static String truncate(String value, int maxLength) {
+        if (value == null) return "";
+        return value.length() <= maxLength ? value : value.substring(0, maxLength);
     }
 }

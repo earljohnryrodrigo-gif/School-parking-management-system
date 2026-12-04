@@ -21,7 +21,7 @@ import javax.swing.border.EmptyBorder;
 /** Collapsible dark navigation rail used by the dashboard. */
 public final class NavigationSidebar extends JPanel {
     private static final long serialVersionUID = 1L;
-    private static final int EXPANDED_WIDTH = 260;
+    private static final int EXPANDED_WIDTH = 282;
     private static final int COLLAPSED_WIDTH = 68;
     private final JPanel itemsPanel = new JPanel();
     private final JPanel brandPanel = new JPanel(new BorderLayout(10, 0));
@@ -43,7 +43,7 @@ public final class NavigationSidebar extends JPanel {
         JPanel top = new JPanel(new BorderLayout(0, 14));
         top.setOpaque(false);
         brandPanel.setOpaque(false);
-        brandMark.setOpaque(true); brandMark.setBackground(Theme.PRIMARY_BLUE); brandMark.setForeground(Color.WHITE);
+        brandMark.setOpaque(true); brandMark.setBackground(Theme.ORANGE); brandMark.setForeground(Color.WHITE);
         brandMark.setFont(new Font("Segoe UI", Font.BOLD, 18));
         brandMark.setPreferredSize(new Dimension(38, 38));
         brandName.setForeground(Color.WHITE); brandName.setFont(new Font("Segoe UI", Font.BOLD, 14));
@@ -104,9 +104,21 @@ public final class NavigationSidebar extends JPanel {
     private JButton navButton(String icon, String label, Runnable action) {
         JButton button = new JButton(); button.setHorizontalAlignment(JButton.LEFT);
         button.setFont(new Font("Segoe UI", Font.PLAIN, 12)); button.setFocusPainted(false);
-        button.setBorder(new EmptyBorder(9, 8, 9, 8)); button.setCursor(java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR));
+        button.setBorder(new EmptyBorder(9, 6, 9, 6)); button.setCursor(java.awt.Cursor.getPredefinedCursor(java.awt.Cursor.HAND_CURSOR));
         button.setMaximumSize(new Dimension(Integer.MAX_VALUE, 40)); button.setAlignmentX(LEFT_ALIGNMENT);
         button.addActionListener(e -> action.run());
+        button.addMouseListener(new java.awt.event.MouseAdapter() {
+            @Override public void mouseEntered(java.awt.event.MouseEvent e) {
+                if (!Boolean.TRUE.equals(button.getClientProperty("nav.active"))) {
+                    button.setBackground(Theme.PRIMARY_NAVY_LIGHT);
+                }
+            }
+            @Override public void mouseExited(java.awt.event.MouseEvent e) {
+                if (!Boolean.TRUE.equals(button.getClientProperty("nav.active"))) {
+                    button.setBackground(Theme.PRIMARY_NAVY);
+                }
+            }
+        });
         button.putClientProperty("nav.icon", icon); button.putClientProperty("nav.label", label);
         return button;
     }
@@ -124,11 +136,11 @@ public final class NavigationSidebar extends JPanel {
                 button.setHorizontalAlignment(JButton.LEFT);
                 String badge = item.badgeCount > 0
                         ? " <span style='background-color:#DC2626;color:white'>&nbsp;" + item.badgeCount + "&nbsp;</span>" : "";
-                button.setText("<html><nobr><table cellpadding='0' cellspacing='0'><tr><td width='26' align='center'>"
-                        + item.data.icon + "</td><td>" + item.data.label + badge + "</td></tr></table></nobr></html>");
+                button.setText("<html><nobr><table cellpadding='0' cellspacing='0'><tr><td width='26' align='center'>" + item.data.icon + "</td><td nowrap>" + item.data.label + badge + "</td></tr></table></nobr></html>");
                 button.setToolTipText(null);
             }
-            button.setBackground(active ? Theme.PRIMARY_BLUE : Theme.PRIMARY_NAVY);
+            button.putClientProperty("nav.active", active);
+            button.setBackground(active ? Theme.ORANGE : Theme.PRIMARY_NAVY);
             button.setForeground(active ? Color.WHITE : new Color(203, 213, 225));
             button.setOpaque(true); button.setContentAreaFilled(true); button.setBorderPainted(false);
             button.setFont(new Font("Segoe UI", active ? Font.BOLD : Font.PLAIN, 12));

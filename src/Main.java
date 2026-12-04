@@ -23,7 +23,8 @@ public class Main {
             frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
             frame.setUndecorated(false);
             frame.addWindowListener(new java.awt.event.WindowAdapter() {
-                @Override public void windowClosing(java.awt.event.WindowEvent event) {
+                @Override
+                public void windowClosing(java.awt.event.WindowEvent event) {
                     for (Window window : Window.getWindows()) {
                         if (window != frame && window.isDisplayable()) window.dispose();
                     }
@@ -45,10 +46,12 @@ public class Main {
             DashboardPanel mainDashboard = new DashboardPanel(service, () -> cards.show(root, "LOGIN"));
             dashboard[0] = mainDashboard;
             root.add(mainDashboard, "DASHBOARD");
+            root.add(new LoginPanel(service, showSignup, showDashboard), "LOGIN");
             frame.add(root);
-            cards.show(root, "LOGIN");
+            //cards.show(root, "LOGIN");
             frame.setLocationRelativeTo(null);
             frame.setVisible(true);
         });
     }
 }
+

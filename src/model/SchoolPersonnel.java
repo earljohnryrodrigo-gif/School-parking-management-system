@@ -8,13 +8,38 @@ public class SchoolPersonnel {
     private final String passwordHash;
     private String assignedSlotNumber;
     private String reservedSlotNumber;
+    private final String department;
+    private final String userId;
+    private final String username;
+    private final String fullName;
 
     public SchoolPersonnel(String personnelId, String name, String password) {
         this.personnelId = personnelId;
+        this.userId = null;
+        this.department = "";
+        this.fullName = name;
+        this.username = null;
         this.name = name;
         this.passwordHash = PasswordHasher.hash(password);
         this.assignedSlotNumber = null;
         this.reservedSlotNumber = null;
+    }
+
+    public SchoolPersonnel(String personnelId, String userId, String department, String fullName, String username, String password) {
+        this.personnelId = personnelId;
+        this.userId = userId;
+        this.department = department;
+        this.fullName = fullName;
+        this.username = username;
+        this.name = fullName;  // Use fullName as the display name
+        this.passwordHash = PasswordHasher.hash(password);
+        this.assignedSlotNumber = null;
+        this.reservedSlotNumber = null;
+    }
+
+    // Constructor for read-only DB operations (no password needed)
+    public SchoolPersonnel(String personnelId, String userId, String department, String fullName, String username) {
+        this(personnelId, userId, department, fullName, username, "");
     }
 
     public String getPersonnelId() {
@@ -27,6 +52,22 @@ public class SchoolPersonnel {
 
     public String getPassword() {
         return passwordHash;
+    }
+
+    public String getDepartment() {
+        return department;
+    }
+
+    public String getUserId() {
+        return userId;
+    }
+
+    public String getUsername() {
+        return username;
+    }
+
+    public String getFullName() {
+        return fullName;
     }
 
     public String viewAssignedSlot() {

@@ -41,6 +41,7 @@ public final class Theme {
     public static final Color BORDER_MEDIUM = new Color(203, 213, 225);
     public static final Color SIDEBAR = PRIMARY_NAVY;
     public static final Color ORANGE = STATUS_ORANGE;
+    public static final Color ORANGE_HOVER = new Color(194, 65, 12);
 
     public static final Font FONT_TITLE = new Font("Segoe UI", Font.BOLD, 23);
     public static final Font FONT_SUBTITLE = new Font("Segoe UI", Font.PLAIN, 14);
@@ -219,7 +220,7 @@ public final class Theme {
     }
 
     public static JPanel sidebarItem(String label, boolean active) {
-        JPanel item = new JPanel(new BorderLayout()); item.setOpaque(true); item.setBackground(active ? PRIMARY_BLUE : PRIMARY_NAVY);
+        JPanel item = new JPanel(new BorderLayout()); item.setOpaque(true); item.setBackground(active ? ORANGE : PRIMARY_NAVY);
         item.setBorder(new EmptyBorder(12, 16, 12, 16)); item.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
         JLabel text = new JLabel(label); text.setFont(FONT_LABEL_BOLD); text.setForeground(TEXT_WHITE); item.add(text, BorderLayout.CENTER);
         if (!active) addHoverEffectToPanel(item);

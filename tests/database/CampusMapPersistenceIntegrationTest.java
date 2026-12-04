@@ -42,7 +42,7 @@ public final class CampusMapPersistenceIntegrationTest {
     private static final Set<String> TEST_SCHEMA_TABLES = Set.of(
             "user_accounts", "student_profiles", "personnel_profiles", "parking_slots", "vehicles",
             "vehicle_applications", "vehicle_application_payments", "reservations", "parking_records",
-            "vehicle_reminders", "campus_map_landmarks");
+            "vehicle_reminders", "campus_map_landmarks", "admin_activity_log");
 
     private CampusMapPersistenceIntegrationTest() { }
 

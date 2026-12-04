@@ -43,7 +43,7 @@ public final class ParkingSlotPersistenceIntegrationTest {
     private static final Set<String> TEST_SCHEMA_TABLES = Set.of(
             "user_accounts", "student_profiles", "personnel_profiles", "parking_slots", "vehicles",
             "vehicle_applications", "vehicle_application_payments", "reservations", "parking_records",
-            "vehicle_reminders", "campus_map_landmarks");
+            "vehicle_reminders", "campus_map_landmarks", "admin_activity_log");
 
     private ParkingSlotPersistenceIntegrationTest() { }
 
@@ -715,6 +715,7 @@ public final class ParkingSlotPersistenceIntegrationTest {
         try (Connection connection = DatabaseConnection.getConnection()) {
             connection.setAutoCommit(false);
             try {
+                deleteRowsByIds(connection, "admin_activity_log", "admin_id", GENERATED_USER_IDS);
                 deleteRowsByIds(connection, "parking_records", "record_id", GENERATED_PARKING_RECORD_IDS);
                 deleteRowsByIds(connection, "parking_records", "user_id", GENERATED_USER_IDS);
                 deleteRowsByIds(connection, "reservations", "reservation_id", GENERATED_RESERVATION_IDS);
